@@ -145,6 +145,36 @@ class ContextComposerTests(unittest.TestCase):
         assert result_id is not None
         self.assertEqual(handler.resolve_tool_result(result_id).output, "complete-0")
 
+    def test_describe_matches_tool_result_limit_projection(self) -> None:
+        handler = ContextHandlerLinear(_Compactor())
+        handler.add_user_message("run tools")
+        for index in range(2):
+            handler.add_assistant_message(
+                AssistantTurnInput(
+                    content="",
+                    reasoning="",
+                    tool_calls=(ToolCallInput(call_id=f"call_{index}", name="shell", arguments={}),),
+                    usage=TokenUsage(),
+                    model_duration_ms=None,
+                    round_duration_ms=None,
+                    created_at=None,
+                ),
+                (ToolResultInput(
+                    call_id=f"call_{index}", tool_name="shell", output=f"complete-{index}",
+                    images=(), ok=True, duration_ms=1, created_at=None,
+                ),),
+            )
+        handler.tool_result_context_limit = 1
+        rows = ContextComposer((handler,)).describe(
+            snapshot=ContextSnapshot(handler=handler),
+        )
+        tool_rows = [row for row in rows if row["type"] == "tool"]
+        self.assertEqual(len(tool_rows), 2)
+        self.assertTrue(tool_rows[0]["truncated"])
+        self.assertGreater(tool_rows[0]["length"], 0)
+        self.assertNotEqual(tool_rows[0]["length"], len("complete-0"))
+        self.assertFalse(tool_rows[1].get("truncated", False))
+
     def test_priority_precedes_position(self) -> None:
         handler = ContextHandlerLinear(_Compactor())
         composer = ContextComposer((

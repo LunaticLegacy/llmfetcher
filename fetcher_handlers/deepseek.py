@@ -53,6 +53,9 @@ class DeepSeekHandler(OpenAIHandler):
 
     provider_names = frozenset({"deepseek"})
     selection_priority = 100
+    default_base_url = "https://api.deepseek.com"
+    # LLMFetcher owns the visible, cancellation-aware timeout retry loop.
+    sdk_max_retries = 0
 
     @classmethod
     def supports_backend(cls, backend: LLMBackendConfig) -> bool:

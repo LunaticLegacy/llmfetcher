@@ -12,13 +12,16 @@ from ..multimodal import openai_image_messages, bounded_resolver
 
 class OpenAIHandler(LLMBackendHandler):
     provider_names = frozenset({"openai"})
+    default_base_url: str | None = None
+    sdk_max_retries = 2
 
     def __init__(self, fetcher, backend):
         super().__init__(fetcher, backend)
         import openai
         self.client = openai.OpenAI(
             api_key=backend.api_key,
-            base_url=backend.api_url,
+            base_url=backend.api_url or self.default_base_url,
+            max_retries=self.sdk_max_retries,
         )
 
     @staticmethod

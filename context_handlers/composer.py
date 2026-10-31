@@ -329,6 +329,7 @@ class ContextComposer:
         )
         rows: list[JsonObject] = []
         index = 0
+        blocks = self.blocks(effective)
         if effective.system_prompt:
             rows.append({
                 "index": index,
@@ -338,7 +339,7 @@ class ContextComposer:
                 "persisted": False,
             })
             index += 1
-        for block in self.blocks(effective):
+        for block in blocks:
             message = block.message
             content = message.content if message is not None else block.content
             rows.append({
@@ -354,6 +355,21 @@ class ContextComposer:
                 "persisted": block.persistent,
             })
             index += 1
+        # Keep the inspector aligned with the dispatch projection.  The
+        # actual request may replace older tool results with an omission
+        # placeholder; reporting their original lengths makes the preview
+        # claim a larger prompt than the model receives.
+        if effective.handler is not None:
+            original_messages: list[RequestMessage] = []
+            if effective.system_prompt:
+                original_messages.append(RequestMessage(role="system", content=effective.system_prompt))
+            original_messages.extend(self.render(blocks))
+            limited_messages = effective.handler.limit_tool_result_messages(original_messages)
+            if len(limited_messages) == len(rows):
+                for row, original, limited in zip(rows, original_messages, limited_messages):
+                    if original.role == "tool" and original.content != limited.content:
+                        row["length"] = len(limited.content or "")
+                        row["truncated"] = True
         return rows
 
     def catalog(self, snapshot: ContextSnapshot) -> list[ContextBlockSource]:
