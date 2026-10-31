@@ -6,6 +6,11 @@ except ImportError:
     CodexHandler = None
 
 try:
+    from .codex_app_server import CodexAppServerHandler
+except ImportError:
+    CodexAppServerHandler = None
+
+try:
     from .openai import OpenAIHandler
 except ImportError:
     OpenAIHandler = None  # pragma: no cover — optional handler
@@ -42,6 +47,7 @@ __all__ = [
     "ToolSchemaDict",
     "LLMBackendHandler",
     "CodexHandler",
+    "CodexAppServerHandler",
     "OpenAIHandler",
     "DeepSeekHandler",
     "LiteLLMHandler",

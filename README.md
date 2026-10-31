@@ -129,10 +129,28 @@ Supported handler names are:
 | --- | --- | --- |
 | `openai` | OpenAI-compatible Chat Completions | OpenAI and compatible endpoints |
 | `deepseek` | DeepSeek (OpenAI-compatible) | DeepSeek chat and reasoner models (`reasoning_content`, `prompt_cache_hit_tokens`) |
+| `codex` | Codex Responses API or Codex App Server | HTTPS uses Responses API; `ws://` / `wss://` uses App Server |
 | `anthropic` | Anthropic Messages API | Claude-compatible endpoints |
 | `litellm` | LiteLLM | LiteLLM-supported providers |
 | `openvino` | OpenVINO | Local inference |
 | `onnxruntime` | ONNX Runtime GenAI | Local inference |
+
+For a local Codex App Server, keep `provider="codex"` and use its WebSocket
+listener as the connector URL. The connector API key is used as the optional
+WebSocket Bearer token.
+
+```python
+LLMBackendConfig(
+    name="codex-local",
+    provider="codex",
+    model="gpt-5-codex",
+    api_url="ws://127.0.0.1:8770",
+    api_key="<app-server-token>",  # blank when WebSocket auth is disabled
+)
+```
+
+The WebSocket handler performs the App Server `initialize` handshake, keeps a
+thread for the connector lifetime, and maps each request to `turn/start`.
 
 Multi-backend fallback is not the same as task-aware model routing. See
 [Current limitations](#current-limitations).
