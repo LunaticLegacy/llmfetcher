@@ -52,8 +52,8 @@ class ContextSQLiteConcurrencyTests(unittest.TestCase):
                     connection.execute("BEGIN IMMEDIATE")
                     connection.execute(
                         "INSERT OR REPLACE INTO messages(timeline, payload) "
-                        "VALUES (?, ?)",
-                        (100, "{}"),
+                        "VALUES (:timeline, :payload)",
+                        {"timeline": 100, "payload": "{}"},
                     )
                     locked.set()
                     release.wait(5)

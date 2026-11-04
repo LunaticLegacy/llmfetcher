@@ -192,9 +192,11 @@ class WebSearchStore:
         }
         with self._connection() as connection:
             connection.execute(
-                "INSERT INTO web_search_settings(id, settings_json, updated_at) VALUES(1, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET settings_json=excluded.settings_json, updated_at=excluded.updated_at",
-                (json.dumps(merged, ensure_ascii=False), time.time()),
+                "INSERT INTO web_search_settings(id, settings_json, updated_at) "
+                "VALUES(1, :settings_json, :updated_at) "
+                "ON CONFLICT(id) DO UPDATE SET settings_json=excluded.settings_json, "
+                "updated_at=excluded.updated_at",
+                {"settings_json": json.dumps(merged, ensure_ascii=False), "updated_at": time.time()},
             )
         return merged
 
@@ -204,10 +206,18 @@ class WebSearchStore:
         with self._connection() as connection:
             connection.execute(
                 "INSERT INTO web_search_usage(provider, day, calls, successes, failures, results, duration_ms) "
-                "VALUES (?, ?, 1, ?, ?, ?, ?) ON CONFLICT(provider, day) DO UPDATE SET "
+                "VALUES (:provider, :day, 1, :successes, :failures, :results, :duration_ms) "
+                "ON CONFLICT(provider, day) DO UPDATE SET "
                 "calls=calls+1, successes=successes+excluded.successes, failures=failures+excluded.failures, "
                 "results=results+excluded.results, duration_ms=duration_ms+excluded.duration_ms",
-                (provider, day, int(ok), int(not ok), result_count, duration_ms),
+                {
+                    "provider": provider,
+                    "day": day,
+                    "successes": int(ok),
+                    "failures": int(not ok),
+                    "results": result_count,
+                    "duration_ms": duration_ms,
+                },
             )
 
     def usage(self, days: int = 30) -> list[dict[str, Any]]:
@@ -216,8 +226,9 @@ class WebSearchStore:
         with self._connection() as connection:
             rows = connection.execute(
                 "SELECT provider, SUM(calls) calls, SUM(successes) successes, SUM(failures) failures, "
-                "SUM(results) results, SUM(duration_ms) duration_ms FROM web_search_usage WHERE day >= ? "
-                "GROUP BY provider ORDER BY calls DESC, provider", (cutoff,)
+                "SUM(results) results, SUM(duration_ms) duration_ms FROM web_search_usage "
+                "WHERE day >= :cutoff GROUP BY provider ORDER BY calls DESC, provider",
+                {"cutoff": cutoff},
             ).fetchall()
         return [dict(row) for row in rows]
 

@@ -21,7 +21,10 @@ from llmfetcher.context_handlers.linear.codec import (
     tool_result_from_dict,
     tool_result_to_dict,
 )
-from llmfetcher.context_handlers.storage import SQLiteContextStorage
+from llmfetcher.context_handlers.storage import (
+    SQLiteContextStorage,
+    _TOOL_RESULT_CHUNK,
+)
 from llmfetcher.llm_types import (
     AssistantContextItem,
     AssistantTurnInput,
@@ -216,6 +219,43 @@ class StorageV2Tests(unittest.TestCase):
                 list(pool.map(write, range(64)))
 
             self.assertEqual(storage.count_tool_results(database), 64)
+
+    def test_reading_results_across_chunks_returns_every_stored_pair(self) -> None:
+        # ``read_tool_results`` binds a fixed-width IN list, so the chunk loop is
+        # only reached when the caller asks for more ids than one chunk holds.
+        count = _TOOL_RESULT_CHUNK * 2 + 3
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "context.sqlite3"
+            storage = SQLiteContextStorage()
+            results = [_result(index) for index in range(count)]
+            storage.append_rows(
+                database,
+                [],
+                [],
+                [
+                    (result.result_id.value, json.dumps(tool_result_to_dict(result)))
+                    for result in results
+                ],
+            )
+
+            requested = [result.result_id.value for result in results]
+            stored = dict(storage.read_tool_results(database, requested))
+
+            # Order is not part of the contract: several chunks are concatenated.
+            self.assertEqual(set(stored), set(requested))
+            for result in results:
+                self.assertEqual(
+                    tool_result_from_dict(
+                        cast(JsonObject, json.loads(stored[result.result_id.value]))
+                    ),
+                    result,
+                )
+
+            # The None padding must never match a stored row, so a short request
+            # returns exactly what was asked for.
+            single = storage.read_tool_results(database, [requested[0]])
+            self.assertEqual(len(single), 1)
+            self.assertEqual(single[0][0], requested[0])
 
 
 if __name__ == "__main__":

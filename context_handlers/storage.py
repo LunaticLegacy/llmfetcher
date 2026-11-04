@@ -226,6 +226,129 @@ class ContextStorage(Protocol):
         ...
 
 
+# ---------------------------------------------------------------------------
+# Static SQL
+# ---------------------------------------------------------------------------
+# Every statement below is one complete literal, selected by dict lookup on an
+# already-validated boolean or table name. Nothing is assembled from fragments at
+# call time: a fragment typo only surfaces on the first query in production, and
+# an interpolated identifier or placeholder list is exactly the shape that SQL
+# injection and silent value-misalignment grow out of.
+#
+# The two row tables are allowlisted by ``SQLiteContextStorage._TABLES``; an
+# unknown name now raises KeyError at the dispatch site instead of reaching
+# SQLite as query text.
+_INSERT_MESSAGE_SQL = (
+    "INSERT OR REPLACE INTO messages(timeline, payload) "
+    "VALUES (:timeline, :payload)"
+)
+_INSERT_ARCHIVE_SQL = (
+    "INSERT OR REPLACE INTO archive(timeline, payload) VALUES (:timeline, :payload)"
+)
+_DELETE_MESSAGE_SQL = "DELETE FROM messages WHERE timeline = :timeline"
+_INSERT_TOOL_RESULT_SQL = (
+    "INSERT OR REPLACE INTO tool_results(result_id, payload) "
+    "VALUES (:result_id, :payload)"
+)
+
+# ``read_tool_results`` cannot know its id count in advance, so the statement is
+# a fixed-width list padded with None instead of a generated placeholder run.
+# NULL never equals a stored result_id, so padding can only ever match nothing.
+_TOOL_RESULT_CHUNK = 50
+_READ_TOOL_RESULTS_SQL = (
+    "SELECT result_id, payload FROM tool_results WHERE result_id IN ("
+    ":id_0, :id_1, :id_2, :id_3, :id_4, :id_5, :id_6, :id_7, :id_8, :id_9, "
+    ":id_10, :id_11, :id_12, :id_13, :id_14, :id_15, :id_16, :id_17, :id_18, :id_19, "
+    ":id_20, :id_21, :id_22, :id_23, :id_24, :id_25, :id_26, :id_27, :id_28, :id_29, "
+    ":id_30, :id_31, :id_32, :id_33, :id_34, :id_35, :id_36, :id_37, :id_38, :id_39, "
+    ":id_40, :id_41, :id_42, :id_43, :id_44, :id_45, :id_46, :id_47, :id_48, :id_49)"
+)
+
+_TOOL_RESULT_KEYS = tuple("id_%d" % _index for _index in range(_TOOL_RESULT_CHUNK))
+if _READ_TOOL_RESULTS_SQL.count(":id_") != _TOOL_RESULT_CHUNK:
+    raise RuntimeError("tool-result IN statement disagrees with its chunk width")
+
+# ``include_archive`` selects one of two readable sources; the UNION ALL keeps
+# active and archived rows on a single timeline.
+_READ_ROWS_SQL = {
+    False: "SELECT timeline, payload FROM messages ORDER BY timeline ASC",
+    True: (
+        "SELECT timeline, payload FROM ("
+        "SELECT timeline, payload FROM messages "
+        "UNION ALL SELECT timeline, payload FROM archive) ORDER BY timeline ASC"
+    ),
+}
+
+# Total visible rows; independent of the cursor so it is computed once per page.
+_PAGE_TOTAL_SQL = {
+    False: "SELECT COUNT(*) FROM (SELECT timeline, payload FROM messages)",
+    True: (
+        "SELECT COUNT(*) FROM (SELECT timeline, payload FROM messages "
+        "UNION ALL SELECT timeline, payload FROM archive)"
+    ),
+}
+
+# Newest-first page, keyed by (include_archive, has_cursor). The cursor predicate
+# stays a separate literal instead of ``WHERE (:before IS NULL OR timeline < :before)``
+# because the null-safe form makes SQLite fall back to SCAN and loses the
+# ``SEARCH ... USING INTEGER PRIMARY KEY (rowid<?)`` plan that deep paging needs.
+_PAGE_ROWS_SQL = {
+    (False, False): (
+        "SELECT timeline, payload FROM (SELECT timeline, payload FROM messages) "
+        "ORDER BY timeline DESC LIMIT :limit"
+    ),
+    (False, True): (
+        "SELECT timeline, payload FROM (SELECT timeline, payload FROM messages) "
+        "WHERE timeline < :before ORDER BY timeline DESC LIMIT :limit"
+    ),
+    (True, False): (
+        "SELECT timeline, payload FROM (SELECT timeline, payload FROM messages "
+        "UNION ALL SELECT timeline, payload FROM archive) "
+        "ORDER BY timeline DESC LIMIT :limit"
+    ),
+    (True, True): (
+        "SELECT timeline, payload FROM (SELECT timeline, payload FROM messages "
+        "UNION ALL SELECT timeline, payload FROM archive) "
+        "WHERE timeline < :before ORDER BY timeline DESC LIMIT :limit"
+    ),
+}
+
+# Older-row probe; only run when the page came back non-empty.
+_PAGE_HAS_OLDER_SQL = {
+    False: (
+        "SELECT EXISTS(SELECT 1 FROM (SELECT timeline, payload FROM messages) "
+        "WHERE timeline < :before)"
+    ),
+    True: (
+        "SELECT EXISTS(SELECT 1 FROM (SELECT timeline, payload FROM messages "
+        "UNION ALL SELECT timeline, payload FROM archive) WHERE timeline < :before)"
+    ),
+}
+
+# Archive-only paging, keyed by has_cursor.
+_ARCHIVE_PAGE_SQL = {
+    False: (
+        "SELECT timeline, payload FROM archive "
+        "ORDER BY timeline DESC LIMIT :limit"
+    ),
+    True: (
+        "SELECT timeline, payload FROM archive "
+        "WHERE timeline < :before ORDER BY timeline DESC LIMIT :limit"
+    ),
+}
+
+# Identifier dispatch: SQLite cannot bind a table name, so the allowlisted name
+# selects a prewritten statement instead of being interpolated into one.
+_COUNT_SQL = {
+    "messages": "SELECT COUNT(*) FROM messages",
+    "archive": "SELECT COUNT(*) FROM archive",
+}
+_MAX_TIMELINE_SQL = {
+    "messages": "SELECT COALESCE(MAX(timeline), 0) FROM messages",
+    "archive": "SELECT COALESCE(MAX(timeline), 0) FROM archive",
+}
+
+
 class SQLiteContextStorage:
     """SQLite implementation of :class:`ContextStorage`.
 
@@ -365,23 +488,23 @@ class SQLiteContextStorage:
                     # Upsert each newly created active row.
                     for timeline, payload in messages:
                         connection.execute(
-                            "INSERT OR REPLACE INTO messages(timeline, payload) VALUES (?, ?)",
-                            (timeline, payload),
+                            _INSERT_MESSAGE_SQL,
+                            {"timeline": timeline, "payload": payload},
                         )
                     # Upsert archived rows, then enforce the archive invariant: an
                     # archived timeline must no longer be visible as active context.
                     for timeline, payload in archive:
                         connection.execute(
-                            "INSERT OR REPLACE INTO archive(timeline, payload) VALUES (?, ?)",
-                            (timeline, payload),
+                            _INSERT_ARCHIVE_SQL,
+                            {"timeline": timeline, "payload": payload},
                         )
-                        connection.execute("DELETE FROM messages WHERE timeline = ?", (timeline,))
+                        connection.execute(_DELETE_MESSAGE_SQL, {"timeline": timeline})
                     # Resolve-by-reference is only safe when the result commits
                     # in the same transaction as the item pointing at it.
                     for result_id, payload in tool_results:
                         connection.execute(
-                            "INSERT OR REPLACE INTO tool_results(result_id, payload) VALUES (?, ?)",
-                            (result_id, payload),
+                            _INSERT_TOOL_RESULT_SQL,
+                            {"result_id": result_id, "payload": payload},
                         )
                     connection.commit()
                 except Exception:
@@ -408,14 +531,20 @@ class SQLiteContextStorage:
         """
         if not result_ids:
             return []
+        rows: list[Any] = []
         connection = self._connect(database, readonly=True)
         try:
-            placeholders = ",".join("?" for _ in result_ids)
-            rows = connection.execute(
-                f"SELECT result_id, payload FROM tool_results "
-                f"WHERE result_id IN ({placeholders})",
-                tuple(result_ids),
-            ).fetchall()
+            # Chunked so the statement stays one static literal. Padding with
+            # None is safe: NULL never equals a stored result_id.
+            for offset in range(0, len(result_ids), _TOOL_RESULT_CHUNK):
+                chunk: list[Any] = list(result_ids[offset:offset + _TOOL_RESULT_CHUNK])
+                chunk += [None] * (_TOOL_RESULT_CHUNK - len(chunk))
+                rows.extend(
+                    connection.execute(
+                        _READ_TOOL_RESULTS_SQL,
+                        dict(zip(_TOOL_RESULT_KEYS, chunk)),
+                    ).fetchall()
+                )
         finally:
             connection.close()
         return [(str(result_id), str(payload)) for result_id, payload in rows]
@@ -464,8 +593,11 @@ class SQLiteContextStorage:
                     connection.execute("DELETE FROM messages")
                     # Write the replacement rows in a single batched statement.
                     connection.executemany(
-                        "INSERT OR REPLACE INTO messages(timeline, payload) VALUES (?, ?)",
-                        list(rows),
+                        _INSERT_MESSAGE_SQL,
+                        [
+                            {"timeline": timeline, "payload": payload}
+                            for timeline, payload in rows
+                        ],
                     )
                     connection.commit()
                 except Exception:
@@ -493,17 +625,9 @@ class SQLiteContextStorage:
         Returns:
             Every stored row, oldest first.
         """
-        # Active rows only, or the shared timeline of active and archived rows.
-        source = (
-            "SELECT timeline, payload FROM messages "
-            "UNION ALL SELECT timeline, payload FROM archive"
-            if include_archive else "SELECT timeline, payload FROM messages"
-        )
         connection = self._connect(database, readonly=True)
         try:
-            rows = connection.execute(
-                f"SELECT timeline, payload FROM ({source}) ORDER BY timeline ASC"
-            ).fetchall()
+            rows = connection.execute(_READ_ROWS_SQL[include_archive]).fetchall()
         finally:
             connection.close()
         # Normalize the driver's row tuples to plain int/str pairs.
@@ -536,33 +660,24 @@ class SQLiteContextStorage:
         database = self._database_path(checkpoint)
         # Bound the page size regardless of what the caller asked for.
         bounded = max(1, min(int(limit), 200))
-        # Active rows only, or the shared timeline of active and archived rows.
-        source = (
-            "SELECT timeline, payload FROM messages "
-            "UNION ALL SELECT timeline, payload FROM archive"
-            if include_archive else "SELECT timeline, payload FROM messages"
-        )
-        # Add the exclusive cursor predicate only when a cursor was supplied.
-        where = ""
-        values: tuple[object, ...] = ()
-        if before_timeline is not None:
-            where = " WHERE timeline < ?"
-            values = (before_timeline,)
+        # The cursor variant is picked by lookup, not by string building.
+        has_cursor = before_timeline is not None
+        # Unused dict keys are ignored, so one superset dict serves both variants.
+        parameters: dict[str, Any] = {"limit": bounded, "before": before_timeline}
         # Resolve the sidecar path next to the pointer and read read-only.
         connection = self._connect(database, readonly=True)
         try:
             # Total visible rows is independent of the cursor.
-            total_row = connection.execute(f"SELECT COUNT(*) FROM ({source})").fetchone()
+            total_row = connection.execute(_PAGE_TOTAL_SQL[include_archive]).fetchone()
             # Newest-first page for this cursor.
             rows = connection.execute(
-                f"SELECT timeline, payload FROM ({source}){where} "
-                "ORDER BY timeline DESC LIMIT ?",
-                (*values, bounded),
+                _PAGE_ROWS_SQL[(include_archive, has_cursor)],
+                parameters,
             ).fetchall()
             # Expose a next cursor only when older rows actually remain.
             older = bool(rows) and connection.execute(
-                f"SELECT EXISTS(SELECT 1 FROM ({source}) WHERE timeline < ?)",
-                (rows[-1][0],),
+                _PAGE_HAS_OLDER_SQL[include_archive],
+                {"before": rows[-1][0]},
             ).fetchone()[0] == 1
         finally:
             connection.close()
@@ -602,18 +717,13 @@ class SQLiteContextStorage:
         """
         database = self._database_path(checkpoint)
         bounded = max(1, min(int(limit), 200))
-        where = ""
-        values: tuple[object, ...] = ()
-        if before_timeline is not None:
-            where = " WHERE timeline < ?"
-            values = (before_timeline,)
+        has_cursor = before_timeline is not None
         connection = self._connect(database, readonly=True)
         try:
             # Fetch one extra row so ``has_more`` never requires COUNT(*).
             rows = connection.execute(
-                f"SELECT timeline, payload FROM archive{where} "
-                "ORDER BY timeline DESC LIMIT ?",
-                (*values, bounded + 1),
+                _ARCHIVE_PAGE_SQL[has_cursor],
+                {"limit": bounded + 1, "before": before_timeline},
             ).fetchall()
         finally:
             connection.close()
@@ -635,11 +745,11 @@ class SQLiteContextStorage:
         Returns:
             Current row count.
         """
-        # Validate before interpolating the identifier into the query.
+        # Validate, then dispatch to the prewritten statement for that table.
         table = self._check_table(table)
         connection = self._connect(database, readonly=True)
         try:
-            return int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            return int(connection.execute(_COUNT_SQL[table]).fetchone()[0])
         finally:
             connection.close()
 
@@ -653,13 +763,11 @@ class SQLiteContextStorage:
         Returns:
             Largest timeline, or zero for an empty table.
         """
-        # Validate before interpolating the identifier into the query.
+        # Validate, then dispatch to the prewritten statement for that table.
         table = self._check_table(table)
         connection = self._connect(database, readonly=True)
         try:
-            row = connection.execute(
-                f"SELECT COALESCE(MAX(timeline), 0) FROM {table}"
-            ).fetchone()
+            row = connection.execute(_MAX_TIMELINE_SQL[table]).fetchone()
         finally:
             connection.close()
         return int(row[0])

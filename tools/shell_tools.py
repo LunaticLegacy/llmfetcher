@@ -1,3 +1,10 @@
+"""
+TODO: build a REAL sandbox for shell.
+The sandbox SHOULD be:
+- Cross-platform
+- Thread safe
+- Separate the sandbox to ANOTHER module...?
+"""
 import os
 import re
 import shlex
