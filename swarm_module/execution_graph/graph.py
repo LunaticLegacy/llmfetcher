@@ -1601,8 +1601,11 @@ class ExecutionGraph:
                 (ready or running or not self._dynamic_ready.empty())
                 and not self._shutdown_requested.is_set()
             ):
-                if target_agent is None:
-                    self._drain_dynamic_ready(ready, remaining_dependencies)
+                # Dynamic dispatches (``dispatch_task`` / ``revive_agent``)
+                # belong to the turn that created them in every mode: a
+                # browser-targeted turn still owns the workers it revives.
+                # Skipping this drain left them queued forever.
+                self._drain_dynamic_ready(ready, remaining_dependencies)
                 # --- submit ready agents up to the concurrency limit ----
                 while (
                     ready
@@ -1615,8 +1618,15 @@ class ExecutionGraph:
                         is_routing_node = agent_name in self._routing_nodes
                         if agent_name not in self.agent_dict:
                             continue
+                        # Only the target Agent itself receives the fresh
+                        # user turn; workers drained from ``_dynamic_ready``
+                        # keep their normal task-assignment path.
+                        turn_agent = (
+                            target_agent is not None
+                            and agent_name == target_agent
+                        )
                         input_message = (
-                            message if target_agent is not None else self._build_input(
+                            message if turn_agent else self._build_input(
                                 agent_name=agent_name,
                                 initial_message=message,
                                 outputs=outputs,
@@ -1625,7 +1635,7 @@ class ExecutionGraph:
                         routing_fn = self._routers.get(agent_name)
                         agent_instance = self.agent_dict.get(agent_name)
                         task_id = self._task_by_agent.get(agent_name)
-                        if target_agent is not None:
+                        if turn_agent:
                             # A browser-targeted turn is a fresh user turn,
                             # never a replay of an older task assignment.
                             task_id = None
@@ -1695,7 +1705,14 @@ class ExecutionGraph:
                     running_agents[future] = agent_instance
 
                 if not running:
-                    continue
+                    # Nothing is running and nothing is left to submit (the
+                    # loop above only leaves ``ready`` non-empty when the
+                    # concurrency limit is hit). No Agent remains that could
+                    # enqueue dynamic work or observe a pending stop, so the
+                    # next iteration cannot make progress: end the turn
+                    # instead of spinning here without sleep, emit or stop
+                    # check, which pinned target turns forever.
+                    break
                 if self._shutdown_requested.is_set():
                     break
 
