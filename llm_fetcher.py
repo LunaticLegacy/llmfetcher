@@ -18,6 +18,7 @@ import time
 from math import isfinite
 from typing import (
     Generator,
+    Any,
     Dict,
     Callable,
     List,
@@ -145,6 +146,10 @@ class StreamUsageCapture:
     def raw(self) -> dict[str, JsonValue] | None:
         """Return the merged raw usage mapping, or ``None`` when absent."""
         return dict(self._fields) if self._fields else None
+
+
+class RequestObservationError(RuntimeError):
+    """A required durable observation failed; do not retry provider I/O."""
 
 
 class LLMFetcher:
@@ -667,6 +672,7 @@ class LLMFetcher:
         on_request: Optional[Callable[[RemoteRequestSnapshot], None]] = None,
         on_retry: Optional[Callable[[int], None]] = None,
         usage_sink: Optional[TokenUsage] = None,
+        attempt_observer: Any = None,
         controller: ExecutionController | None = None,
     ) -> Generator[str, None]:
         """Execute a streaming completion with backend fallback and retry.
@@ -749,6 +755,8 @@ class LLMFetcher:
 
                 attempts = self._max_attempts(backend)
                 for attempt_index in range(attempts):
+                    observed=False
+                    attempt_chunks=[]
                     try:
                         self._raise_if_force_stopped(controller)
                         handler, snapshot, tool_name_map = self._prepare_backend_request(
@@ -759,6 +767,10 @@ class LLMFetcher:
                         active_handler = handler
                         if on_request is not None:
                             on_request(snapshot)
+                        if attempt_observer is not None:
+                            try:attempt_observer.started(backend,snapshot)
+                            except Exception as error:raise RequestObservationError('cannot persist request start') from error
+                            observed=True
                         raw = handler.create_completion(
                             messages=messages,
                             temperature=temperature,
@@ -776,13 +788,21 @@ class LLMFetcher:
                         ):
                             self._raise_if_force_stopped(controller)
                             yielded_any = True
+                            if attempt_observer is not None:attempt_chunks.append(text)
                             yield text
-                        if usage_sink is not None:
-                            raw_usage = capture.raw
-                            if raw_usage:
-                                add_usage(usage_sink, handler.normalize_usage(raw_usage))
+                        raw_usage=capture.raw
+                        normalized=handler.normalize_usage(raw_usage) if raw_usage else None
+                        if usage_sink is not None and normalized is not None:add_usage(usage_sink,normalized)
+                        if attempt_observer is not None:
+                            try:attempt_observer.completed("".join(attempt_chunks),normalized)
+                            except Exception as error:raise RequestObservationError('cannot persist request result') from error
                         return
-                    except Exception as exc:
+                    except BaseException as exc:
+                        if isinstance(exc,RequestObservationError):raise
+                        if attempt_observer is not None and observed:
+                            try:attempt_observer.failed(exc,"".join(attempt_chunks))
+                            except Exception as error:raise RequestObservationError('cannot persist request failure') from error
+                        if not isinstance(exc,Exception):raise
                         self._raise_if_force_stopped(controller)
                         error = self._normalize_exception(backend, exc)
                         if (

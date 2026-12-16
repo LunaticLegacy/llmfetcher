@@ -146,6 +146,9 @@ class Agent:
         self.context_handler.tool_result_context_limit = tool_result_context_limit
         configured_linear = self.context_handler.linear
         configured_linear.tool_result_context_limit = tool_result_context_limit
+        binder=getattr(self.context_handler,'bind_checkpoint',None)
+        if binder is not None:binder(self.context_path)
+
         # The Agent is the sole Composer owner. Every source other than the
         # handler is supplied explicitly by the host; no source is inherited
         # from a ContextHandler-owned registry.
@@ -881,7 +884,7 @@ class Agent:
         desired_context_threshold: int = self.max_context_threshold
         context_file = Path(self.context_path) if self.context_path is not None else None   # if context file exists.
         load_result = False
-        if context_file is not None and context_file.exists():
+        if context_file is not None and (context_file.exists() or context_file.with_suffix(context_file.suffix+".sqlite3").exists()):
             load_result = self.context_handler.load(context_file)
             if not load_result:
                 raise ContextLoadError(f"Could not load context checkpoint: {context_file}")

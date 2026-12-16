@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol, Sequence
 
 from .base import checkpoint_lock
+from .durable import is_durable_pointer, read_context_metadata
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,7 @@ def is_sqlite_context_pointer(pointer: Any) -> bool:
         isinstance(pointer, dict)
         and pointer.get("storage") == "sqlite"
         and "schema_version" not in pointer
+        and ("format" not in pointer or is_durable_pointer(pointer))
     )
 
 
@@ -443,7 +445,7 @@ class SQLiteContextStorage:
             ValueError: If the pointer is malformed or names an unsafe path.
             OSError: If the pointer cannot be read.
         """
-        pointer = json.loads(checkpoint.read_text(encoding="utf-8"))
+        pointer = read_context_metadata(checkpoint)
         if not isinstance(pointer, dict):
             raise ValueError("checkpoint must be an object")
         if not is_sqlite_context_pointer(pointer):

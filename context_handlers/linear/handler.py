@@ -16,13 +16,20 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import sqlite3
+import inspect
+from types import SimpleNamespace
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import replace, asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, cast, override
 
 from ..base import ContextHandler, checkpoint_lock, replace_checkpoint
+from ..durable import DurableContextStore, ContextConflictError, is_durable_pointer, read_context_metadata
+from ..compaction_history import CompactionAttemptObserver
+from ...llm_types.request import RemoteRequestSnapshot
+from ...llm_types import LLMRequestCancelled
 from ..composer import ContextBlock, ContextBlockSource, ContextPosition, ContextSnapshot
 from ..storage import (
     ContextStorage,
@@ -150,9 +157,9 @@ class ContextHandlerLinear(ContextHandler):
         self.graph_checkpoint: str | None = None
         self.context_editing: dict[str, object] = {}
         self._usage_records: list[UsageRecord] = []
-        # These diagnostics are intentionally transient: applications can
-        # report the failed compaction attempt without persisting raw model
-        # output in the durable conversation file.
+        # In-memory diagnostics supplement (not replace) durable failed-attempt
+        # records when a checkpoint is bound. Memory-only handlers keep the
+        # same diagnostic interface without creating files.
         self.last_compaction_error: Optional[str] = None
         self.last_compaction_raw: Optional[str] = None
 
@@ -168,6 +175,18 @@ class ContextHandlerLinear(ContextHandler):
         # newly created timeline rows instead of rewriting the transcript.
         self._storage_message_high_water = 0
         self._storage_archive_high_water = 0
+        self._checkpoint_path: Path | None = None
+        self._checkpoint_writer = None
+        self._durable: DurableContextStore | None = None
+        self._context_id: str | None = None
+        self._revision: int | None = None
+        self._legacy_format = False
+        self._handler_id = "linear"
+        self.execution_id: str | None = None
+        self._pending_compaction: str | None = None
+        self.last_mirror_error: Exception | None = None
+        self._starting_compaction = None
+
 
     # -- public API ---------------------------------------------------------
     # System prompt should NOT be included in this context manager.
@@ -224,6 +243,7 @@ class ContextHandlerLinear(ContextHandler):
             message: Human-readable compaction status description.
             data: Structured payload for the browser (round, sizes, ratios).
         """
+        if getattr(self,'_active_compaction_id',None):data={**data,'compaction_id':self._active_compaction_id}
         hook = self.event_hook
         if hook is None:
             return
@@ -392,6 +412,7 @@ class ContextHandlerLinear(ContextHandler):
             reason and ``last_compaction_raw`` retains an unparseable model
             content response for the current process only.
         """
+        self._active_compaction_id=None
         if not self.messages:
             self.last_compaction_error = "No active messages are available to compact."
             self.last_compaction_raw = None
@@ -444,6 +465,25 @@ class ContextHandlerLinear(ContextHandler):
         request_preview = self.compaction_request_preview()
         compaction_input = request_preview.text
         context_size = self._estimate_context_size()
+        compaction_id=None;observer=None;observer_options={};logical=False
+        if self._checkpoint_path is not None and isinstance(self.storage,SQLiteContextStorage) and not self._legacy_format:
+            boundary={'archive':[{'item_id':item.item_id.value,'timeline':item.timeline} for item in archived_messages],
+                      'retain':[{'item_id':item.item_id.value,'timeline':item.timeline} for item in retained_messages]}
+            compaction_id=uuid.uuid4().hex
+            self._starting_compaction=(compaction_id,asdict(request_preview),boundary,self.execution_id,
+                'threshold' if context_size>self.compress_threshold else 'manual')
+            try:self._write_boundary()
+            except BaseException as error:
+                if self._durable is not None:
+                    self._durable.terminate(compaction_id,'failed',{'stage':'prepare','type':type(error).__name__,'message':str(error)[:1000]})
+                raise
+            finally:self._starting_compaction=None
+            logical='attempt_observer' not in inspect.signature(self.llm_handler.fetch_stream).parameters
+            observer=CompactionAttemptObserver(self._durable,compaction_id,logical=logical)
+            if not logical:observer_options['attempt_observer']=observer
+
+        context_size = self._estimate_context_size()
+        self._active_compaction_id=compaction_id
         self._emit_compaction_event(
             "context:compact_started",
             f"Context compaction started (round {round_index})",
@@ -460,6 +500,11 @@ class ContextHandlerLinear(ContextHandler):
         try:
             stream_usage = TokenUsage()
             chunks: list[str] = []
+            if observer is not None and logical:
+                backend=getattr(self.llm_handler,'default_backend_config',SimpleNamespace(provider='custom',name='custom',model='unknown'))
+                observer.started(backend,RemoteRequestSnapshot(model=backend.model,
+                    messages=[{'role':'system','content':request_preview.system_prompt},{'role':'user','content':request_preview.text}],
+                    temperature=request_preview.temperature,max_tokens=request_preview.max_tokens,stream=True))
             for chunk in self.llm_handler.fetch_stream(
                 msg=request_preview.text,
                 system_prompt=request_preview.system_prompt,
@@ -468,12 +513,14 @@ class ContextHandlerLinear(ContextHandler):
                 context_handler=None,
                 usage_sink=stream_usage,
                 controller=controller,
+                **observer_options,
             ):
                 # Issue 7: never emit one lifecycle event per streamed
                 # chunk.  The compaction transcript keeps only the opening
                 # (compact_started) and terminal (success/failed) events so
                 # the durable trace stays readable and compact.
                 chunks.append(chunk)
+            if observer is not None and logical:observer.completed("".join(chunks),stream_usage)
             result = LLMOutput(
                 content="".join(chunks),
                 provider=self.llm_handler.default_backend_config.provider,
@@ -481,7 +528,10 @@ class ContextHandlerLinear(ContextHandler):
                 model=self.llm_handler.default_backend_config.model,
                 usage=stream_usage,
             )
-        except Exception as exc:
+        except BaseException as exc:
+            if observer is not None:
+                if logical:observer.failed(exc)
+                self._durable.terminate(compaction_id,'cancelled' if isinstance(exc,LLMRequestCancelled) or not isinstance(exc,Exception) else 'failed',{'stage':'request','type':type(exc).__name__,'message':str(exc)[:1000]})
             self.last_compaction_error = f"Compaction model request failed: {exc}"
             self._emit_compaction_event(
                 "context:compact_failed",
@@ -499,6 +549,7 @@ class ContextHandlerLinear(ContextHandler):
         compacted_raw: str = result.content
 
         if not compacted_raw.strip():
+            if compaction_id:self._durable.terminate(compaction_id,'failed',{'stage':'parse','message':'empty response'})
             self.last_compaction_error = "Compaction model returned an empty content field."
             self._emit_compaction_event(
                 "context:compact_failed",
@@ -513,6 +564,7 @@ class ContextHandlerLinear(ContextHandler):
 
         abstract_msg = parse_compacted_abstract(compacted_raw)
         if not abstract_msg:
+            if compaction_id:self._durable.terminate(compaction_id,'failed',{'stage':'parse','message':'no usable context_abstract'})
             self.last_compaction_error = (
                 "Compaction model response did not contain a usable "
                 "<context_abstract> element."
@@ -533,6 +585,7 @@ class ContextHandlerLinear(ContextHandler):
         # Count archived messages from the boundary computed before the
         # compactor ran.
         archived_count = len(archived_messages)
+        previous=(self.abstract,list(self.messages),list(self.archive),self._pending_resume)
         self.abstract = ContextSummaryItem(
             item_id=ContextItemId.new(),
             timeline=self._round,
@@ -556,6 +609,17 @@ class ContextHandlerLinear(ContextHandler):
         # ``messages``: it must not consume a timeline slot, must not be
         # re-archived by a later compaction, and must not be persisted.
         self._pending_resume = not self.messages
+        if compaction_id:
+            try:
+                self._durable.generated(compaction_id,observer.winning,context_item_to_dict(self.abstract))
+                self._pending_compaction=compaction_id
+                self._emit_compaction_event('context:compact_generated','Compaction summary generated',{'round':round_index,'summary_id':self.abstract.item_id.value})
+                self._write_boundary()
+            except BaseException as error:
+                self.abstract,self.messages,self.archive,self._pending_resume=previous;self._pending_compaction=None
+                self._durable.terminate(compaction_id,'superseded' if isinstance(self.last_save_error,ContextConflictError) else 'failed',{'stage':'commit','type':type(error).__name__,'message':str(error)[:1000]})
+                raise
+            self._emit_compaction_event('context:compact_committed','Compaction context committed',{'round':round_index,'checkpoint_generation':self.checkpoint_generation})
         self._emit_compaction_event(
             "context:compact_success",
             f"Context compaction completed (round {round_index}): "
@@ -750,6 +814,8 @@ class ContextHandlerLinear(ContextHandler):
             return self._save_locked(target, checkpoint_generation=checkpoint_generation, graph_checkpoint=graph_checkpoint)
 
     def _save_locked(self, target: Path, *, checkpoint_generation: str | None = None, graph_checkpoint: str | None = None) -> bool:
+        if isinstance(self.storage, SQLiteContextStorage) and not self._legacy_format:
+            return self._save_durable(target,checkpoint_generation=checkpoint_generation,graph_checkpoint=graph_checkpoint)
         try:
             self.last_save_error = None
             generation = checkpoint_generation or uuid.uuid4().hex
@@ -824,14 +890,20 @@ class ContextHandlerLinear(ContextHandler):
         try:
             target = Path(path)
             with checkpoint_lock(target):
+                if not target.exists() and target.with_suffix(target.suffix+'.sqlite3').exists():
+                    store=DurableContextStore(target.with_suffix(target.suffix+'.sqlite3'))
+                    head=store.head()
+                    return self._load_durable(target,{'format':'angelus.context','format_version':1,'storage':'sqlite','database':store.database.name,'context_id':head.context_id})
                 raw = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, sqlite3.Error, ValueError):
             return False
 
         try:
             if not isinstance(raw, dict):
                 raise ValueError("checkpoint must be an object")
             pointer = cast(JsonObject, raw)
+            if is_durable_pointer(pointer):
+                return self._load_durable(target,pointer)
             if not is_sqlite_context_pointer(pointer):
                 raise ValueError("checkpoint is not a linear context pointer")
             compress_threshold = pointer.get("compress_threshold")
@@ -898,6 +970,8 @@ class ContextHandlerLinear(ContextHandler):
 
             # Commit parsed state only after every field validates. A corrupt
             # checkpoint therefore cannot erase a retained Agent's memory.
+            self._legacy_format = True
+            self._checkpoint_path = target
             self.compress_threshold = compress_threshold
             self.abstract = abstract
             self.messages = messages
@@ -913,8 +987,98 @@ class ContextHandlerLinear(ContextHandler):
             # The resume prompt is derived state, never persisted.
             self._pending_resume = False
             return True
-        except (TypeError, KeyError, ValueError):
+        except (OSError, sqlite3.Error, TypeError, KeyError, ValueError):
             return False
+
+    def bind_checkpoint(self, path, *, checkpoint_writer=None):
+        """Bind persistence before automatic compaction can run on the first turn."""
+        self._checkpoint_path = Path(path) if path else None
+        self._checkpoint_writer = checkpoint_writer
+
+    def _write_boundary(self):
+        if self._checkpoint_path is None:return
+        writer=self._checkpoint_writer or self.save
+        if not writer(self._checkpoint_path):
+            raise RuntimeError(f"cannot commit context checkpoint: {self.last_save_error}")
+
+    def _load_durable(self, target, pointer):
+        store=DurableContextStore.from_pointer(target,pointer)
+        head,raw_summary,rows,results,archive_max=store.load_snapshot()
+        messages=[context_item_from_dict(row) for row in rows]
+        abstract=context_item_from_dict(raw_summary) if raw_summary else None
+        decoded_results={identity:tool_result_from_dict(row) for identity,row in results.items()}
+        self.compress_threshold=head.compress_threshold
+        self.messages=messages;self.abstract=abstract;self.archive=[]
+        self.tool_results=decoded_results;self._persisted_result_ids=set(decoded_results)
+        self._round=head.round;self._revision=head.revision;self._context_id=head.context_id
+        self._handler_id=head.handler_id;self._durable=store;self._checkpoint_path=target;self._legacy_format=False
+        self.checkpoint_generation=head.checkpoint_generation
+        self.graph_checkpoint=head.handler_state.get('graph_checkpoint')
+        self.context_editing=dict(head.handler_state.get('context_editing',{}))
+        self._storage_message_high_water=max((item.timeline for item in messages),default=0)
+        self._storage_archive_high_water=archive_max;self._pending_resume=bool(abstract and not messages)
+        self._pending_compaction=None
+        return True
+
+    def _save_durable(self, target, *, checkpoint_generation=None, graph_checkpoint=None, replace_active=False):
+        try:
+            self.last_save_error=None
+            if target.exists() and self._durable is None:
+                raise ValueError('load the existing context before saving; automatic format conversion is disabled')
+            if self._durable is not None and self._durable.database.resolve()!=target.with_suffix(target.suffix+'.sqlite3').resolve():
+                raise ValueError('saving a loaded context to a different database requires an explicit export')
+            store=self._durable or DurableContextStore(target.with_suffix(target.suffix+'.sqlite3'))
+            identity=self._context_id or uuid.uuid4().hex
+            generation=checkpoint_generation or uuid.uuid4().hex
+            messages=[item for item in self.messages if replace_active or item.timeline>self._storage_message_high_water]
+            archived=[item for item in self.archive if item.timeline>self._storage_archive_high_water]
+            results=[record for identity,record in self.tool_results.items() if identity not in self._persisted_result_ids or replace_active]
+            state={'context_editing':dict(self.context_editing)}
+            graph=graph_checkpoint if graph_checkpoint is not None else self.graph_checkpoint
+            if graph:state['graph_checkpoint']=graph
+            head=store.save_context(expected_revision=self._revision,context_id=identity,generation=generation,
+                handler_id=self._handler_id,round=self._round,threshold=self.compress_threshold,
+                summary=context_item_to_dict(self.abstract) if self.abstract else None,
+                messages=[(item.timeline,json.dumps(context_item_to_dict(item),ensure_ascii=False)) for item in messages],
+                archive=[(item.timeline,json.dumps(context_item_to_dict(item),ensure_ascii=False)) for item in archived],
+                results=[(item.result_id.value,json.dumps(tool_result_to_dict(item),ensure_ascii=False)) for item in results],
+                handler_state=state,compaction_id=self._pending_compaction,replace_active=replace_active,new_compaction=self._starting_compaction)
+            self._durable=store;self._context_id=head.context_id;self._revision=head.revision
+            self.checkpoint_generation=head.checkpoint_generation;self.graph_checkpoint=graph
+            self._checkpoint_path=target;self._pending_compaction=None
+            self._storage_message_high_water=max([self._storage_message_high_water,*[item.timeline for item in messages]])
+            self._storage_archive_high_water=max([self._storage_archive_high_water,*[item.timeline for item in archived]])
+            self._persisted_result_ids.update(item.result_id.value for item in results)
+            pointer={'format':'angelus.context','format_version':1,'storage':'sqlite','database':store.database.name,
+                'context_id':head.context_id,'checkpoint_generation':head.checkpoint_generation,
+                'current_summary_id':head.current_summary_id,'last_compaction_id':head.last_compaction_id}
+            temp_path=None
+            try:
+                target.parent.mkdir(parents=True,exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=target.parent,delete=False) as handle:
+                    temp_path=Path(handle.name);json.dump(pointer,handle,ensure_ascii=False,indent=2);handle.flush();os.fsync(handle.fileno())
+                replace_checkpoint(temp_path,target);self.last_mirror_error=None
+            except OSError as error:
+                if temp_path:temp_path.unlink(missing_ok=True)
+                self.last_mirror_error=error
+                if not target.exists():raise
+            return True
+        except (OSError,sqlite3.Error,ValueError,TypeError) as error:
+            self.last_save_error=error;return False
+
+    def activate_edit(self, items, results, summary, metadata):
+        """Commit replacement messages, tool results, edited summary and head together."""
+        if self._durable is None:raise ValueError('durable context is not loaded')
+        previous=(self.abstract,self.messages,dict(self.tool_results),self._round,dict(self.context_editing))
+        maximum=max(self._round,self.storage.max_timeline(self._durable.database,'messages'),self.storage.max_timeline(self._durable.database,'archive'))+1
+        if summary is not None and summary!=self.abstract:summary=replace(summary,item_id=ContextItemId.new())
+        self.abstract=summary;self.messages=[replace(item,timeline=maximum+index) for index,item in enumerate(items)]
+        self.tool_results.update({record.result_id.value:record for record in results})
+        self._round=self.messages[-1].timeline if self.messages else maximum
+        self.context_editing=dict(metadata)
+        if not self._save_durable(self._checkpoint_path,replace_active=True):
+            self.abstract,self.messages,self.tool_results,self._round,self.context_editing=previous
+            raise ValueError(f'edited context could not be committed: {self.last_save_error}')
 
     def _save_sqlite_rows(self, database: Path) -> None:
         """Append changed context rows in one SQLite transaction.

@@ -118,6 +118,7 @@ class GraphContextHandler(ContextHandler):
             storage=storage,
             keep_recent=keep_recent,
         )
+        self.linear._handler_id="graph"
         self.store = store if store is not None else GraphStore()
         self.builder = GraphBuilder(self.store, fetcher=extraction_fetcher)
         self.retriever = GraphRetriever(
@@ -129,6 +130,10 @@ class GraphContextHandler(ContextHandler):
         self.graph_update_every = max(1, graph_update_every)
         self.graph_save_suffix = graph_save_suffix
         self._init_session_state()
+
+    def bind_checkpoint(self, path):
+        self.linear._handler_id='graph'
+        self.linear.bind_checkpoint(path,checkpoint_writer=self.save)
 
     # -- session state -----------------------------------------------------
 
@@ -515,6 +520,7 @@ class GraphContextHandler(ContextHandler):
             ``True`` only when both the linear context and the graph were
             persisted successfully.
         """
+        self.bind_checkpoint(path)
         target = Path(path)
         with checkpoint_lock(target):
             return self._save_locked(target)
@@ -564,6 +570,8 @@ class GraphContextHandler(ContextHandler):
         a linear-only handler), the in-memory graph is reset so stale
         long-term data never mixes with the restored session.
         """
+        durable_keys=['_durable','_context_id','_revision','_checkpoint_path','_pending_compaction','_legacy_format','_handler_id','_storage_message_high_water','_storage_archive_high_water']
+        previous_durable={key:getattr(self.linear,key) for key in durable_keys}
         previous_linear = {
             "compress_threshold": self.linear.compress_threshold,
             "abstract": copy.deepcopy(self.linear.abstract),
@@ -577,6 +585,7 @@ class GraphContextHandler(ContextHandler):
             "graph_checkpoint": self.linear.graph_checkpoint,
             "context_editing": dict(self.linear.context_editing),
         }
+        self.bind_checkpoint(path)
         loaded = self.linear.load(path)
         if not loaded:
             return False
@@ -590,7 +599,7 @@ class GraphContextHandler(ContextHandler):
             if self.linear.graph_checkpoint
             else Path(f"{path}{self.graph_save_suffix}")
         )
-        graph_reference_valid = not (
+        graph_reference_valid = self.linear._durable is not None or not (
             self.linear.graph_checkpoint
             and self.linear.checkpoint_generation
             and not self.linear.graph_checkpoint.endswith(
@@ -602,6 +611,9 @@ class GraphContextHandler(ContextHandler):
         if self.linear.graph_checkpoint and not graph_loaded:
             # Restore the retained Agent state when a committed companion is
             # missing or corrupt; callers can safely surface a load failure.
+            self.linear.__dict__.update(previous_durable)
+            self.linear.tool_results=previous_linear['tool_results']
+            self.linear._persisted_result_ids=previous_linear['persisted_result_ids']
             self.linear.compress_threshold = previous_linear["compress_threshold"]
             self.linear.abstract = previous_linear["abstract"]
             self.linear.messages = previous_linear["messages"]

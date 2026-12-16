@@ -63,7 +63,7 @@ class ContextSaveDiagnosticTests(unittest.TestCase):
             agent.context_path = Path(directory) / "context.json"
             agent.context_handler = context
             cause = OSError("database is locked")
-            with patch.object(context, "_save_sqlite_rows", side_effect=cause):
+            with patch("llmfetcher.context_handlers.linear.handler.DurableContextStore.save_context", side_effect=cause):
                 with self.assertRaises(ContextSaveError) as caught:
                     agent._save_context()
 
