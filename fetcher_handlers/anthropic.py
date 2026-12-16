@@ -1,4 +1,5 @@
 from __future__ import annotations
+from typing_extensions import override
 
 from ..multimodal import image_blocks, bounded_resolver
 
@@ -6,9 +7,9 @@ import json
 import inspect
 from typing import Iterable, Mapping, Optional, Sequence
 
-from ..llm_types import LLMOutput, LLMToolCall
+from ..llm_types import LLMOutput, LLMToolCall, TokenUsage
 from ._tool_schemas import to_anthropic_tool_schemas
-from .base import JSONValue, LLMBackendConfig, LLMBackendHandler, ToolDefinition, ToolSchemaDict
+from .base import _UsageLike, JSONValue, LLMBackendConfig, LLMBackendHandler, ToolDefinition, ToolSchemaDict
 
 
 class AnthropicHandler(LLMBackendHandler):
@@ -203,6 +204,33 @@ class AnthropicHandler(LLMBackendHandler):
             stop_reason=self._read_field(response, "stop_reason", None),
             usage=self.normalize_usage(self._read_field(response, "usage", None)),
         )
+
+    @override
+    def normalize_usage(
+        self,
+        usage: _UsageLike | Mapping[str, JSONValue] | None,
+    ) -> TokenUsage:
+        """Include cache reads/writes in input; count only reads as cache hits.
+
+        Anthropic Messages reports uncached input separately from cached input.
+        DeepSeek's Messages-compatible endpoint uses the same convention. The
+        existing TokenUsage contract remains unchanged for downstream consumers.
+        """
+        raw = dict(usage) if isinstance(usage, Mapping) else self._usage_to_dict(usage)
+        # Lightweight usage objects need not implement SDK model_dump; the
+        # base extractor only copies their common input/output attributes.
+        for name in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            if name not in raw:
+                value = getattr(usage, name, None)
+                if value is not None:
+                    raw[name] = value
+        normalized = super().normalize_usage(raw)
+        cache_read = int(raw.get("cache_read_input_tokens") or 0)
+        cache_write = int(raw.get("cache_creation_input_tokens") or 0)
+        normalized.input_tokens += cache_read + cache_write
+        normalized.cached_tokens = cache_read
+        normalized.total_tokens = normalized.input_tokens + normalized.output_tokens
+        return normalized
 
     def iter_stream_text(
         self,
