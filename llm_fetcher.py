@@ -167,6 +167,13 @@ class LLMFetcher:
     """
 
     @staticmethod
+    def list_models(provider: str, api_key: str = "", api_url: str = "",
+                    models_url: str = "", timeout: float = 10):
+        """Discover remote model IDs without constructing an Agent or backend."""
+        from .model_discovery import list_models
+        return list_models(provider, api_key, api_url, models_url, timeout)
+
+    @staticmethod
     def list_available_backend_providers() -> tuple[str, ...]:
         """Return all provider names supported by registered handlers, sorted.
 
