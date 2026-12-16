@@ -9,7 +9,7 @@ nearest index owns every `context_handlers/*.py` source; the top-level
 | `base.py` | `ContextHandler` abstract contract: message assembly, checkpoint save/load, compaction hooks, and an `extra_usage` counter for internal LLM calls. |
 | [`linear/`](linear/INDEX.md) | `ContextHandlerLinear` durable linear transcript: state orchestration (`handler.py`), serialization (`codec.py`), compaction planning (`compaction.py`), message rendering (`rendering.py`) and bounded paging (`paging.py`). |
 | [`sage/`](sage/INDEX.md) | `SageContext` indexes the active transcript as a set of context trees (`tree.py`); durable rows, compaction and reads are delegated to a composed linear handler. |
-| [`storage.py`](storage.py) | `ContextStorage` port plus the schema-3 SQLite row store (`SQLiteContextStorage`) and `is_sqlite_context_pointer`. The only place that knows table names or issues SQL. |
+| [`storage.py`](storage.py) | `ContextStorage` port plus the SQLite row store (`SQLiteContextStorage`) and `is_sqlite_context_pointer`. Row-level SQL owner; canonical head/summary transactions are owned by `durable.py`. |
 | `retrieved.py` | `RetrievedContextHandler` composes durable linear history with a provider-backed retrieval channel. |
 | `archive_retrieval.py` | Bounded lexical retrieval over raw archived `LLMContext` values: `ArchiveRetrievalConfig`, `ArchiveEvidence`, `ArchiveRetrievalResult`, `retrieve_archive`. No file I/O or LLM calls. |
 | `tlb.py` | `TLBContextHandler` adapter over `rag_module_tlb`; `PathStatus` / `WorkingStatus` track traversal state. |
@@ -23,6 +23,21 @@ nearest index owns every `context_handlers/*.py` source; the top-level
   and Sage handlers delegate storage to the linear handler.
 - Retrieval composition must not leak internal tool/transcript state into the
   primary Agent's visible model rounds.
+
+## Durable context heads and compaction history
+
+`durable.py` owns ContextHead, the seven-table static DDL, transactional saves,
+revision CAS, immutable summaries, generated/committed compaction records,
+attempts, bounded history reads and explicit owner-only interruption reconciliation.
+`compaction_history.py` observes LLMFetcher dispatch attempts; custom old-protocol
+compactors are explicitly marked logical_fetch. SQL remains inside the storage
+boundary (`storage.py` for row ports; `durable.py` for rich checkpoint transactions).
+
+`read_context_metadata` resolves new pointers through the canonical DB head;
+JSON contains entry/references only. New runtime loads recover all active messages,
+while UI/archive projections remain bounded. Save failure diagnostics distinguish
+initial entry publication failure from a stale existing mirror after DB commit.
+No background format conversion or hidden provider retry accounting is performed.
 
 <!-- BEGIN GENERATED SYMBOL MAP -->
 
@@ -59,6 +74,9 @@ nearest index owns every `context_handlers/*.py` source; the top-level
 | [base.py](base.py#L336) | `ContextHandler.save` | `path: str \| Path` | `bool` | Save context from disk. |
 | [base.py](base.py#L348) | `ContextHandler.load` | `path: str \| Path` | `bool` | Load context from disk. |
 | [base.py](base.py#L360) | `ContextHandler.clear_context` | `None` | `bool` | Clear context. |
+| [compaction_history.py](compaction_history.py#L11) | `CompactionAttemptObserver.started` | `backend: Any, request: Any` | `Any` | Implement `CompactionAttemptObserver.started`. |
+| [compaction_history.py](compaction_history.py#L15) | `CompactionAttemptObserver.completed` | `text: Any, usage: Any` | `Any` | Implement `CompactionAttemptObserver.completed`. |
+| [compaction_history.py](compaction_history.py#L20) | `CompactionAttemptObserver.failed` | `error: Any, text: Any` | `Any` | Implement `CompactionAttemptObserver.failed`. |
 | [composer.py](composer.py#L77) | `ContextSource.source_id` | `None` | `str` | Return the stable source identity with no setter. |
 | [composer.py](composer.py#L85) | `ContextSource.build_blocks` | `snapshot: ContextSnapshot` | `Sequence[ContextBlock]` | Project source state into request blocks. |
 | [composer.py](composer.py#L93) | `ContextHandlerPort.limit_tool_result_messages` | `messages: list[RequestMessage]` | `list[RequestMessage]` | Bound tool-result text for the outgoing model request. |
@@ -73,8 +91,30 @@ nearest index owns every `context_handlers/*.py` source; the top-level
 | [composer.py](composer.py#L269) | `ContextComposer.render` | `blocks: Sequence[ContextBlock]` | `list[RequestMessage]` | Render blocks as provider-neutral request messages. |
 | [composer.py](composer.py#L286) | `ContextComposer.compose` | `snapshot: ContextSnapshot, system_prompt: str \| None` | `list[RequestMessage]` | Build the complete request in the canonical context order. |
 | [composer.py](composer.py#L313) | `ContextComposer.describe` | `snapshot: ContextSnapshot, system_prompt: str \| None` | `list[JsonObject]` | Describe the exact composed messages with source provenance. |
-| [composer.py](composer.py#L359) | `ContextComposer.catalog` | `snapshot: ContextSnapshot` | `list[ContextBlockSource]` | List block sources the active handler declares, present or not. |
-| [composer.py](composer.py#L387) | `HandlerContextSource.build_blocks` | `snapshot: ContextSnapshot` | `Sequence[ContextBlock]` | Render the handler's durable context without its system prompt. |
+| [composer.py](composer.py#L375) | `ContextComposer.catalog` | `snapshot: ContextSnapshot` | `list[ContextBlockSource]` | List block sources the active handler declares, present or not. |
+| [composer.py](composer.py#L403) | `HandlerContextSource.build_blocks` | `snapshot: ContextSnapshot` | `Sequence[ContextBlock]` | Render the handler's durable context without its system prompt. |
+| [durable.py](durable.py#L181) | `is_durable_pointer` | `value: Any` | `bool` | Implement `is_durable_pointer`. |
+| [durable.py](durable.py#L185) | `_json` | `value: Any` | `str` | Implement `_json`. |
+| [durable.py](durable.py#L196) | `DurableContextStore.from_pointer` | `checkpoint: Path, pointer: dict \| None` | `Any` | Implement `DurableContextStore.from_pointer`. |
+| [durable.py](durable.py#L211) | `DurableContextStore.connection` | `write: Any` | `Iterator[sqlite3.Connection]` | Implement `DurableContextStore.connection`. |
+| [durable.py](durable.py#L224) | `DurableContextStore.initialize` | `None` | `Any` | Implement `DurableContextStore.initialize`. |
+| [durable.py](durable.py#L236) | `DurableContextStore._head` | `connection: Any` | `ContextHead` | Implement `DurableContextStore._head`. |
+| [durable.py](durable.py#L242) | `DurableContextStore.head` | `None` | `ContextHead` | Implement `DurableContextStore.head`. |
+| [durable.py](durable.py#L248) | `DurableContextStore._summary` | `connection: Any, identity: Any` | `Any` | Implement `DurableContextStore._summary`. |
+| [durable.py](durable.py#L256) | `DurableContextStore._put_summary` | `connection: Any, summary: Any, origin: Any` | `Any` | Implement `DurableContextStore._put_summary`. |
+| [durable.py](durable.py#L266) | `DurableContextStore.metadata` | `None` | `dict[str, Any]` | Implement `DurableContextStore.metadata`. |
+| [durable.py](durable.py#L275) | `DurableContextStore.load_snapshot` | `None` | `Any` | Implement `DurableContextStore.load_snapshot`. |
+| [durable.py](durable.py#L290) | `DurableContextStore.save_context` | `expected_revision: Any, context_id: Any, generation: Any, handler_id: Any, round: Any, threshold: Any, summary: Any, messages: Any, archive: Any, results: Any, handler_state: Any, compaction_id: Any, replace_active: Any, new_compaction: Any` | `Any` | Implement `DurableContextStore.save_context`. |
+| [durable.py](durable.py#L344) | `DurableContextStore.begin_compaction` | `plan: Any, boundary: Any, execution_id: Any, trigger: Any, expected_revision: Any` | `Any` | Implement `DurableContextStore.begin_compaction`. |
+| [durable.py](durable.py#L355) | `DurableContextStore.begin_attempt` | `identity: Any, request: Any, backend: Any, logical: Any` | `Any` | Implement `DurableContextStore.begin_attempt`. |
+| [durable.py](durable.py#L367) | `DurableContextStore.finish_attempt` | `identity: Any, raw_response: Any, usage: Any, error: Any, status: Any` | `Any` | Implement `DurableContextStore.finish_attempt`. |
+| [durable.py](durable.py#L379) | `DurableContextStore.generated` | `identity: Any, attempt: Any, summary: Any` | `Any` | Implement `DurableContextStore.generated`. |
+| [durable.py](durable.py#L396) | `DurableContextStore.terminate` | `identity: Any, status: Any, error: Any` | `Any` | Implement `DurableContextStore.terminate`. |
+| [durable.py](durable.py#L401) | `DurableContextStore.reconcile` | `execution_ids: Any` | `Any` | Only a runtime owner that confirmed these executions dead may call. |
+| [durable.py](durable.py#L413) | `DurableContextStore._record` | `row: Any` | `Any` | Implement `DurableContextStore._record`. |
+| [durable.py](durable.py#L420) | `DurableContextStore.list_compactions` | `before: Any, limit: Any` | `Any` | Implement `DurableContextStore.list_compactions`. |
+| [durable.py](durable.py#L428) | `DurableContextStore.get_compaction` | `identity: Any` | `Any` | Implement `DurableContextStore.get_compaction`. |
+| [durable.py](durable.py#L439) | `read_context_metadata` | `checkpoint: Path` | `dict` | Resolve canonical metadata for new pointers; legacy readers stay explicit. |
 | [empty.py](empty.py#L61) | `NullContext.add_user_message` | `message: 'str \| UserMessage'` | `None` | Append a user input and index it in the tree. |
 | [empty.py](empty.py#L72) | `NullContext.add_assistant_message` | `turn: AssistantTurnInput, tool_results: Sequence[ToolResultInput], controller: ExecutionController \| None` | `None` | Discard an assistant turn. |
 | [empty.py](empty.py#L91) | `NullContext.build_messages` | `system_prompt: str \| None` | `List[RequestMessage]` | Render the active history exactly as the composed handler does. |
@@ -120,29 +160,29 @@ nearest index owns every `context_handlers/*.py` source; the top-level
 | [retrieved.py](retrieved.py#L800) | `RetrievedContextHandler._slugify` | `text: str` | `str` | Implement `RetrievedContextHandler._slugify`. |
 | [retrieved.py](retrieved.py#L806) | `_image_markers` | `images: Any` | `str` | Render byte-free image provenance markers for one archived message. |
 | [retrieved.py](retrieved.py#L812) | `_render_retrieved_memory` | `sessions: list[dict[str, Any]]` | `str` | Render retrieved sessions as a user-role context block (P0-I). |
-| [storage.py](storage.py#L53) | `is_sqlite_context_pointer` | `pointer: Any` | `bool` | Return whether a parsed checkpoint is a v2 SQLite pointer. |
-| [storage.py](storage.py#L81) | `ContextStorage.append_rows` | `database: Path, messages: Sequence[tuple[int, str]], archive: Sequence[tuple[int, str]], tool_results: Sequence[tuple[str, str]]` | `None` | Append or replace serialized rows atomically. |
-| [storage.py](storage.py#L105) | `ContextStorage.replace_active` | `database: Path, rows: Sequence[tuple[int, str]]` | `None` | Replace every active row, leaving archived rows untouched. |
-| [storage.py](storage.py#L117) | `ContextStorage.read_page` | `checkpoint: Path, before_timeline: int \| None, limit: int, include_archive: bool` | `PersistedContextPage` | Read a bounded page using the checkpoint's database pointer. |
-| [storage.py](storage.py#L138) | `ContextStorage.read_archive_page` | `checkpoint: Path, before_timeline: int \| None, limit: int` | `PersistedArchivePage` | Read one archive-only page using the checkpoint's database pointer. |
-| [storage.py](storage.py#L158) | `ContextStorage.read_rows` | `database: Path, include_archive: bool` | `list[tuple[int, str]]` | Read raw ``(timeline, payload)`` pairs in ascending timeline order. |
-| [storage.py](storage.py#L175) | `ContextStorage.count` | `database: Path, table: str` | `int` | Count rows in one storage-owned table. |
-| [storage.py](storage.py#L187) | `ContextStorage.max_timeline` | `database: Path, table: str` | `int` | Return the greatest timeline in one storage-owned table. |
-| [storage.py](storage.py#L199) | `ContextStorage.read_tool_results` | `database: Path, result_ids: Sequence[str]` | `list[tuple[str, str]]` | Read raw ``(result_id, payload)`` pairs for the requested results. |
-| [storage.py](storage.py#L217) | `ContextStorage.count_tool_results` | `database: Path` | `int` | Count the independently stored tool results. |
-| [storage.py](storage.py#L241) | `SQLiteContextStorage._check_table` | `table: str` | `str` | Validate a table name against the storage-owned allowlist. |
-| [storage.py](storage.py#L260) | `SQLiteContextStorage._connect` | `database: Path, readonly: bool` | `sqlite3.Connection` | Open a SQLite connection, read-only when requested. |
-| [storage.py](storage.py#L278) | `SQLiteContextStorage._ensure_schema` | `connection: sqlite3.Connection` | `None` | Create the row tables and their timeline indexes when absent. |
-| [storage.py](storage.py#L310) | `SQLiteContextStorage._database_path` | `checkpoint: Path` | `Path` | Resolve and validate the sidecar database named by a checkpoint. |
-| [storage.py](storage.py#L333) | `SQLiteContextStorage.append_rows` | `database: Path, messages: Sequence[tuple[int, str]], archive: Sequence[tuple[int, str]], tool_results: Sequence[tuple[str, str]]` | `None` | Append or replace serialized rows in one transaction. |
-| [storage.py](storage.py#L393) | `SQLiteContextStorage.read_tool_results` | `database: Path, result_ids: Sequence[str]` | `list[tuple[str, str]]` | Read the stored payloads for the requested result identities. |
-| [storage.py](storage.py#L423) | `SQLiteContextStorage.count_tool_results` | `database: Path` | `int` | Count the independently stored tool results. |
-| [storage.py](storage.py#L439) | `SQLiteContextStorage.replace_active` | `database: Path, rows: Sequence[tuple[int, str]]` | `None` | Replace every active message row in one transaction. |
-| [storage.py](storage.py#L477) | `SQLiteContextStorage.read_rows` | `database: Path, include_archive: bool` | `list[tuple[int, str]]` | Read every stored row in ascending timeline order. |
-| [storage.py](storage.py#L512) | `SQLiteContextStorage.read_page` | `checkpoint: Path, before_timeline: int \| None, limit: int, include_archive: bool` | `PersistedContextPage` | Read one bounded, newest-first page from the pointer's database. |
-| [storage.py](storage.py#L576) | `SQLiteContextStorage.read_archive_page` | `checkpoint: Path, before_timeline: int \| None, limit: int` | `PersistedArchivePage` | Read one bounded, archive-only page from the pointer's database. |
-| [storage.py](storage.py#L628) | `SQLiteContextStorage.count` | `database: Path, table: str` | `int` | Count rows in one storage-owned table. |
-| [storage.py](storage.py#L646) | `SQLiteContextStorage.max_timeline` | `database: Path, table: str` | `int` | Return the greatest timeline in one storage-owned table. |
+| [storage.py](storage.py#L54) | `is_sqlite_context_pointer` | `pointer: Any` | `bool` | Return whether a parsed checkpoint is a v2 SQLite pointer. |
+| [storage.py](storage.py#L83) | `ContextStorage.append_rows` | `database: Path, messages: Sequence[tuple[int, str]], archive: Sequence[tuple[int, str]], tool_results: Sequence[tuple[str, str]]` | `None` | Append or replace serialized rows atomically. |
+| [storage.py](storage.py#L107) | `ContextStorage.replace_active` | `database: Path, rows: Sequence[tuple[int, str]]` | `None` | Replace every active row, leaving archived rows untouched. |
+| [storage.py](storage.py#L119) | `ContextStorage.read_page` | `checkpoint: Path, before_timeline: int \| None, limit: int, include_archive: bool` | `PersistedContextPage` | Read a bounded page using the checkpoint's database pointer. |
+| [storage.py](storage.py#L140) | `ContextStorage.read_archive_page` | `checkpoint: Path, before_timeline: int \| None, limit: int` | `PersistedArchivePage` | Read one archive-only page using the checkpoint's database pointer. |
+| [storage.py](storage.py#L160) | `ContextStorage.read_rows` | `database: Path, include_archive: bool` | `list[tuple[int, str]]` | Read raw ``(timeline, payload)`` pairs in ascending timeline order. |
+| [storage.py](storage.py#L177) | `ContextStorage.count` | `database: Path, table: str` | `int` | Count rows in one storage-owned table. |
+| [storage.py](storage.py#L189) | `ContextStorage.max_timeline` | `database: Path, table: str` | `int` | Return the greatest timeline in one storage-owned table. |
+| [storage.py](storage.py#L201) | `ContextStorage.read_tool_results` | `database: Path, result_ids: Sequence[str]` | `list[tuple[str, str]]` | Read raw ``(result_id, payload)`` pairs for the requested results. |
+| [storage.py](storage.py#L219) | `ContextStorage.count_tool_results` | `database: Path` | `int` | Count the independently stored tool results. |
+| [storage.py](storage.py#L366) | `SQLiteContextStorage._check_table` | `table: str` | `str` | Validate a table name against the storage-owned allowlist. |
+| [storage.py](storage.py#L385) | `SQLiteContextStorage._connect` | `database: Path, readonly: bool` | `sqlite3.Connection` | Open a SQLite connection, read-only when requested. |
+| [storage.py](storage.py#L403) | `SQLiteContextStorage._ensure_schema` | `connection: sqlite3.Connection` | `None` | Create the row tables and their timeline indexes when absent. |
+| [storage.py](storage.py#L435) | `SQLiteContextStorage._database_path` | `checkpoint: Path` | `Path` | Resolve and validate the sidecar database named by a checkpoint. |
+| [storage.py](storage.py#L458) | `SQLiteContextStorage.append_rows` | `database: Path, messages: Sequence[tuple[int, str]], archive: Sequence[tuple[int, str]], tool_results: Sequence[tuple[str, str]]` | `None` | Append or replace serialized rows in one transaction. |
+| [storage.py](storage.py#L518) | `SQLiteContextStorage.read_tool_results` | `database: Path, result_ids: Sequence[str]` | `list[tuple[str, str]]` | Read the stored payloads for the requested result identities. |
+| [storage.py](storage.py#L554) | `SQLiteContextStorage.count_tool_results` | `database: Path` | `int` | Count the independently stored tool results. |
+| [storage.py](storage.py#L570) | `SQLiteContextStorage.replace_active` | `database: Path, rows: Sequence[tuple[int, str]]` | `None` | Replace every active message row in one transaction. |
+| [storage.py](storage.py#L611) | `SQLiteContextStorage.read_rows` | `database: Path, include_archive: bool` | `list[tuple[int, str]]` | Read every stored row in ascending timeline order. |
+| [storage.py](storage.py#L638) | `SQLiteContextStorage.read_page` | `checkpoint: Path, before_timeline: int \| None, limit: int, include_archive: bool` | `PersistedContextPage` | Read one bounded, newest-first page from the pointer's database. |
+| [storage.py](storage.py#L693) | `SQLiteContextStorage.read_archive_page` | `checkpoint: Path, before_timeline: int \| None, limit: int` | `PersistedArchivePage` | Read one bounded, archive-only page from the pointer's database. |
+| [storage.py](storage.py#L740) | `SQLiteContextStorage.count` | `database: Path, table: str` | `int` | Count rows in one storage-owned table. |
+| [storage.py](storage.py#L758) | `SQLiteContextStorage.max_timeline` | `database: Path, table: str` | `int` | Return the greatest timeline in one storage-owned table. |
 | [tlb.py](tlb.py#L49) | `TLBContextHandler.add_user_message` | `message: 'str \| UserMessage'` | `None` | Append an User input to conversation history. |
 | [tlb.py](tlb.py#L63) | `TLBContextHandler.add_assistant_message` | `turn: AssistantTurnInput, tool_results: Sequence[ToolResultInput], controller: ExecutionController \| None` | `None` | Record an LLM response into the conversation history. |
 | [tlb.py](tlb.py#L82) | `TLBContextHandler.build_messages` | `system_prompt: str \| None` | `List[RequestMessage]` | Build context messages for an LLM request. |
@@ -158,6 +198,7 @@ nearest index owns every `context_handlers/*.py` source; the top-level
 | [archive_retrieval.py](archive_retrieval.py#L46) | `ArchiveEvidence` | `timeline_start: int, timeline_end: int, role: str, score: float, text: str, matched_terms: tuple[str, ...]` | `object` | A bounded, display-safe projection of one archived context record. |
 | [archive_retrieval.py](archive_retrieval.py#L64) | `ArchiveRetrievalResult` | `query: str, evidence: tuple[ArchiveEvidence, ...], scanned_records: int` | `object` | Result metadata plus bounded evidence suitable for later injection. |
 | [base.py](base.py#L72) | `ContextHandler` | `None` | `ABC` | Manages conversational state and exposes it as a context source. |
+| [compaction_history.py](compaction_history.py#L6) | `CompactionAttemptObserver` | `store: Any, compaction_id: Any, logical: Any` | `object` | Provide `CompactionAttemptObserver` behavior. |
 | [composer.py](composer.py#L12) | `ContextPosition` | `None` | `IntEnum` | Canonical position of a block in the assembled request. |
 | [composer.py](composer.py#L29) | `ContextBlock` | `role: MessageRole, content: str, source: str, position: 'ContextPosition', priority: int, persistent: bool, enabled: bool, metadata: Mapping[str, JsonValue], message: RequestMessage \| None` | `object` | One bounded semantic contribution to a model request. |
 | [composer.py](composer.py#L56) | `ContextBlockSource` | `source: str, position: 'ContextPosition'` | `object` | One block source a handler can emit, whether or not it emits one now. |
@@ -167,17 +208,20 @@ nearest index owns every `context_handlers/*.py` source; the top-level
 | [composer.py](composer.py#L118) | `ContextSnapshot` | `handler: ContextHandlerPort \| None, system_prompt: str \| None, current_message: str \| None, metadata: Mapping[str, JsonValue]` | `object` | Read-only information exposed to context providers for one request. |
 | [composer.py](composer.py#L134) | `ContextProvider` | `provider_id: str` | `ContextSource, Protocol` | Plugin contract for adding context without owning conversation state. |
 | [composer.py](composer.py#L155) | `ContextComposer` | `providers: Sequence[ContextSource], priority_overrides: Mapping[str, int] \| None` | `object` | Validate, order, and render provider-produced blocks. |
-| [composer.py](composer.py#L379) | `HandlerContextSource` | `handler: HandlerBlockSource` | `object` | Adapter that exposes a context handler as a composer source. |
+| [composer.py](composer.py#L395) | `HandlerContextSource` | `handler: HandlerBlockSource` | `object` | Adapter that exposes a context handler as a composer source. |
+| [durable.py](durable.py#L164) | `ContextConflictError` | `None` | `ValueError` | A stale handler cannot replace a newer durable context head. |
+| [durable.py](durable.py#L169) | `ContextHead` | `context_id: str, revision: int, checkpoint_generation: str, handler_id: str, round: int, compress_threshold: int, current_summary_id: str \| None, last_compaction_id: str \| None, handler_state: dict[str, Any]` | `object` | Provide `ContextHead` behavior. |
+| [durable.py](durable.py#L189) | `DurableContextStore` | `database: Path, context_id: str \| None` | `object` | Storage-only port; no model, Agent or runtime recovery is owned here. |
 | [empty.py](empty.py#L35) | `NullContext` | `compacting_fetcher: CompactionFetcher, max_context_threshold: int, compaction_output_max_tokens: int, storage: ContextStorage \| None` | `ContextHandler` | Index a composed linear transcript as a set of context trees. |
 | [placement.py](placement.py#L11) | `ToolResultPlacement` | `None` | `StrEnum` | Where an assembled request places the results of a tool batch. |
 | [registry.py](registry.py#L92) | `ContextSettingSpec` | `key: str, title: str, description: str, type: str, default: Any, enum: tuple[str, ...], minimum: float \| None, maximum: float \| None` | `object` | One UI and validation descriptor for a handler-specific setting. |
 | [registry.py](registry.py#L106) | `ContextHandlerSpec` | `id: str, title: str, description: str, factory: Callable[..., ContextHandler], exposed_tools: tuple[str, ...], settings: tuple[ContextSettingSpec, ...]` | `object` | One host-selectable context implementation. |
 | [retrieved.py](retrieved.py#L44) | `_RenderedMessage` | `role: str, content: str, images: tuple[ImageReference, ...], tool_calls: tuple[tuple[str, tuple[ImageReference, ...]], ...]` | `object` | One message projected onto the archival render shape. |
 | [retrieved.py](retrieved.py#L146) | `RetrievedContextHandler` | `project_knowledge_root: str \| Path \| None, user_knowledge_root: str \| Path \| None, tlb_fetcher: CompactionFetcher, compacting_fetcher: CompactionFetcher, classify_fetcher: CompactionFetcher \| None, max_retrieved_sessions: int, retrieval_trigger: str, archive_scope: str, max_context_threshold: int` | `ContextHandler` | TLB-RAG powered conversation memory over linear context. |
-| [storage.py](storage.py#L24) | `PersistedContextPage` | `rows: list[dict[str, Any]], next_before: int \| None, total: int` | `object` | One bounded page returned from durable context storage. |
-| [storage.py](storage.py#L39) | `PersistedArchivePage` | `rows: list[dict[str, Any]], next_before: int \| None, has_more: bool` | `object` | One bounded archive-only page returned from durable storage. |
-| [storage.py](storage.py#L74) | `ContextStorage` | `None` | `Protocol` | Storage contract used by durable context handlers. |
-| [storage.py](storage.py#L229) | `SQLiteContextStorage` | `None` | `object` | SQLite implementation of :class:`ContextStorage`. |
+| [storage.py](storage.py#L25) | `PersistedContextPage` | `rows: list[dict[str, Any]], next_before: int \| None, total: int` | `object` | One bounded page returned from durable context storage. |
+| [storage.py](storage.py#L40) | `PersistedArchivePage` | `rows: list[dict[str, Any]], next_before: int \| None, has_more: bool` | `object` | One bounded archive-only page returned from durable storage. |
+| [storage.py](storage.py#L76) | `ContextStorage` | `None` | `Protocol` | Storage contract used by durable context handlers. |
+| [storage.py](storage.py#L354) | `SQLiteContextStorage` | `None` | `object` | SQLite implementation of :class:`ContextStorage`. |
 | [tlb.py](tlb.py#L14) | `PathStatus` | `None` | `Enum` | An enumerate about paths. |
 | [tlb.py](tlb.py#L24) | `WorkingStatus` | `current_focusing: str, other_path_names: List[str], path_status: List[str]` | `object` | Provide `WorkingStatus` behavior. |
 | [tlb.py](tlb.py#L30) | `TLBContextHandler` | `context_save_path: str \| Path, llm_fetcher_instance: LLMFetcher` | `ContextHandler` | Provide `TLBContextHandler` behavior. |

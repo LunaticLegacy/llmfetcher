@@ -21,6 +21,16 @@ linear context.
 - A generation graph is written first, then its filename is committed through
   the primary context JSON; legacy `<context-path>.graph.json` remains readable.
 
+## Canonical checkpoint integration
+
+`bind_checkpoint` binds the composed linear handler to the graph writer, so
+pre-compaction/final boundaries write immutable graph data before referencing it
+from the canonical SQLite head. Graph reads resolve that head instead of stale
+JSON hints. Failed loads restore both transcript and durable identity/revision
+state. JSON mirror failure after an existing DB commit does not discard the
+committed graph reference. Existing explicit current-format checkpoints retain
+their original loader/writer; no automatic conversion is performed.
+
 <!-- BEGIN GENERATED SYMBOL MAP -->
 
 ## Function Map
@@ -66,32 +76,34 @@ linear context.
 | [graph_store.py](graph_store.py#L520) | `GraphStore.save` | `path: str \| Path` | `bool` | Serialize the graph to JSON. Returns True on success. |
 | [graph_store.py](graph_store.py#L553) | `GraphStore.load` | `path: str \| Path` | `bool` | Deserialize the graph from JSON. Returns True on success. |
 | [graph_store.py](graph_store.py#L567) | `GraphStore.__len__` | `None` | `int` | Implement `GraphStore.__len__`. |
-| [handler.py](handler.py#L130) | `GraphContextHandler._init_session_state` | `None` | `None` | (Re)set all per-session transient state (keeps long-term graph). |
-| [handler.py](handler.py#L146) | `GraphContextHandler.has_retrieved` | `None` | `bool` | True once a retrieval has been performed this session. |
-| [handler.py](handler.py#L151) | `GraphContextHandler.graph_memory` | `None` | `str` | Last rendered ``<graph_memory>`` block (empty when none). |
-| [handler.py](handler.py#L156) | `GraphContextHandler.compaction_generation` | `None` | `int` | Number of compactions observed since the session started. |
-| [handler.py](handler.py#L161) | `GraphContextHandler.compress_threshold` | `None` | `int` | Compaction threshold forwarded from the inner linear handler. |
-| [handler.py](handler.py#L171) | `GraphContextHandler.extra_usage` | `None` | `Any` | Aggregate token usage from linear compaction + graph LLM calls. |
-| [handler.py](handler.py#L191) | `GraphContextHandler.record_usage` | `usage: Optional[Any]` | `None` | Forward one internal LLM call's usage to the inner linear handler. |
-| [handler.py](handler.py#L195) | `GraphContextHandler.drain_usage_records` | `None` | `list[UsageRecord]` | Drain child internal-call records in the order their components run. |
-| [handler.py](handler.py#L209) | `GraphContextHandler.retrieve` | `query: str` | `GraphRetrievalResult` | Run hybrid graph retrieval and store the rendered context block. |
-| [handler.py](handler.py#L225) | `GraphContextHandler.graph_projection` | `None` | `ContextGraphProjection` | Return the console projection of this Agent's entity graph. |
-| [handler.py](handler.py#L236) | `GraphContextHandler.compact` | `controller: ExecutionController \| None, keep_recent: int \| None` | `bool` | Compact the linear context and flush pending graph evidence. |
-| [handler.py](handler.py#L258) | `GraphContextHandler.add_user_message` | `message: 'str \| UserMessage'` | `None` | Append a user message and trigger retrieval when due. |
-| [handler.py](handler.py#L284) | `GraphContextHandler.add_assistant_message` | `turn: AssistantTurnInput, tool_results: Sequence[ToolResultInput], controller: ExecutionController \| None` | `None` | Append an assistant output, detect compaction and flush the graph. |
-| [handler.py](handler.py#L346) | `GraphContextHandler.build_messages` | `system_prompt: str \| None` | `list[RequestMessage]` | Build messages in stable previous/graph/recent/current order. |
-| [handler.py](handler.py#L371) | `GraphContextHandler.build_blocks` | `snapshot: ContextSnapshot` | `list[ContextBlock]` | Expose Graph context sections to the shared Composer. |
-| [handler.py](handler.py#L425) | `GraphContextHandler._render_items` | `items: Sequence[ContextItem], pending_resume: bool` | `list[RequestMessage]` | Render context items through the linear handler's assembler. |
-| [handler.py](handler.py#L439) | `GraphContextHandler._linear_message_sections` | `None` | `tuple[list[ContextItem], list[ContextItem], list[ContextItem]]` | Split linear context into previous, last assistant, and current user. |
-| [handler.py](handler.py#L476) | `GraphContextHandler.save` | `path: str \| Path` | `bool` | Save the conversation AND the companion graph file. |
-| [handler.py](handler.py#L491) | `GraphContextHandler._save_locked` | `target: Path` | `bool` | Implement `GraphContextHandler._save_locked`. |
-| [handler.py](handler.py#L522) | `GraphContextHandler.load` | `path: str \| Path` | `bool` | Restore the conversation and its companion graph. |
-| [handler.py](handler.py#L595) | `GraphContextHandler.clear_context` | `None` | `bool` | Clear the session but keep the long-term memory graph. |
-| [handler.py](handler.py#L603) | `GraphContextHandler._archive_records` | `None` | `list[ContextItem]` | Return the archived context items the linear handler owns. |
-| [handler.py](handler.py#L613) | `GraphContextHandler._retrieve_archive_evidence` | `query: str` | `str` | Render small, provenance-labelled raw evidence for a new query. |
-| [handler.py](handler.py#L647) | `GraphContextHandler._should_retrieve` | `None` | `bool` | Decide whether this newly stored user message should retrieve. |
-| [handler.py](handler.py#L664) | `GraphContextHandler._latest_user_query` | `None` | `str` | Return the newest non-empty user turn for empty previews. |
-| [handler.py](handler.py#L675) | `GraphContextHandler._flush_pending` | `None` | `None` | Ingest buffered items into the graph and clear the buffer. |
+| [handler.py](handler.py#L134) | `GraphContextHandler.bind_checkpoint` | `path: Any` | `Any` | Implement `GraphContextHandler.bind_checkpoint`. |
+| [handler.py](handler.py#L140) | `GraphContextHandler._init_session_state` | `None` | `None` | (Re)set all per-session transient state (keeps long-term graph). |
+| [handler.py](handler.py#L156) | `GraphContextHandler.has_retrieved` | `None` | `bool` | True once a retrieval has been performed this session. |
+| [handler.py](handler.py#L161) | `GraphContextHandler.graph_memory` | `None` | `str` | Last rendered ``<graph_memory>`` block (empty when none). |
+| [handler.py](handler.py#L166) | `GraphContextHandler.compaction_generation` | `None` | `int` | Number of compactions observed since the session started. |
+| [handler.py](handler.py#L171) | `GraphContextHandler.compress_threshold` | `None` | `int` | Compaction threshold forwarded from the inner linear handler. |
+| [handler.py](handler.py#L181) | `GraphContextHandler.extra_usage` | `None` | `Any` | Aggregate token usage from linear compaction + graph LLM calls. |
+| [handler.py](handler.py#L201) | `GraphContextHandler.record_usage` | `usage: Optional[Any]` | `None` | Forward one internal LLM call's usage to the inner linear handler. |
+| [handler.py](handler.py#L205) | `GraphContextHandler.drain_usage_records` | `None` | `list[UsageRecord]` | Drain child internal-call records in the order their components run. |
+| [handler.py](handler.py#L219) | `GraphContextHandler.retrieve` | `query: str` | `GraphRetrievalResult` | Run hybrid graph retrieval and store the rendered context block. |
+| [handler.py](handler.py#L235) | `GraphContextHandler.graph_projection` | `None` | `ContextGraphProjection` | Return the console projection of this Agent's entity graph. |
+| [handler.py](handler.py#L246) | `GraphContextHandler.compact` | `controller: ExecutionController \| None, keep_recent: int \| None` | `bool` | Compact the linear context and flush pending graph evidence. |
+| [handler.py](handler.py#L268) | `GraphContextHandler.add_user_message` | `message: 'str \| UserMessage'` | `None` | Append a user message and trigger retrieval when due. |
+| [handler.py](handler.py#L294) | `GraphContextHandler.add_assistant_message` | `turn: AssistantTurnInput, tool_results: Sequence[ToolResultInput], controller: ExecutionController \| None` | `None` | Append an assistant output, detect compaction and flush the graph. |
+| [handler.py](handler.py#L356) | `GraphContextHandler.build_messages` | `system_prompt: str \| None` | `list[RequestMessage]` | Build messages in stable previous/graph/recent/current order. |
+| [handler.py](handler.py#L381) | `GraphContextHandler.block_source_catalog` | `None` | `tuple[ContextBlockSource, ...]` | Declare every graph section even when a section is empty. |
+| [handler.py](handler.py#L407) | `GraphContextHandler.build_blocks` | `snapshot: ContextSnapshot` | `list[ContextBlock]` | Expose Graph context sections to the shared Composer. |
+| [handler.py](handler.py#L461) | `GraphContextHandler._render_items` | `items: Sequence[ContextItem], pending_resume: bool` | `list[RequestMessage]` | Render context items through the linear handler's assembler. |
+| [handler.py](handler.py#L475) | `GraphContextHandler._linear_message_sections` | `None` | `tuple[list[ContextItem], list[ContextItem], list[ContextItem]]` | Split linear context into previous, last assistant, and current user. |
+| [handler.py](handler.py#L512) | `GraphContextHandler.save` | `path: str \| Path` | `bool` | Save the conversation AND the companion graph file. |
+| [handler.py](handler.py#L528) | `GraphContextHandler._save_locked` | `target: Path` | `bool` | Implement `GraphContextHandler._save_locked`. |
+| [handler.py](handler.py#L559) | `GraphContextHandler.load` | `path: str \| Path` | `bool` | Restore the conversation and its companion graph. |
+| [handler.py](handler.py#L638) | `GraphContextHandler.clear_context` | `None` | `bool` | Clear the session but keep the long-term memory graph. |
+| [handler.py](handler.py#L646) | `GraphContextHandler._archive_records` | `None` | `list[ContextItem]` | Return the archived context items the linear handler owns. |
+| [handler.py](handler.py#L656) | `GraphContextHandler._retrieve_archive_evidence` | `query: str` | `str` | Render small, provenance-labelled raw evidence for a new query. |
+| [handler.py](handler.py#L690) | `GraphContextHandler._should_retrieve` | `None` | `bool` | Decide whether this newly stored user message should retrieve. |
+| [handler.py](handler.py#L707) | `GraphContextHandler._latest_user_query` | `None` | `str` | Return the newest non-empty user turn for empty previews. |
+| [handler.py](handler.py#L718) | `GraphContextHandler._flush_pending` | `None` | `None` | Ingest buffered items into the graph and clear the buffer. |
 | [models.py](models.py#L42) | `EntityNode.to_dict` | `None` | `dict[str, Any]` | Implement `EntityNode.to_dict`. |
 | [models.py](models.py#L46) | `EntityNode.from_dict` | `data: dict[str, Any]` | `'EntityNode'` | Implement `EntityNode.from_dict`. |
 | [models.py](models.py#L86) | `RelationEdge.key` | `None` | `tuple[str, str]` | Undirected canonical edge key (sorted pair). |
@@ -161,7 +173,7 @@ linear context.
 | [builder.py](builder.py#L104) | `IngestStats` | `entities_added: int, relations_added: int, llm_used: bool, fallback_regex: bool, error: str` | `object` | Statistics for one ingest batch. |
 | [builder.py](builder.py#L140) | `GraphBuilder` | `store: GraphStore, fetcher: Optional[ExtractionFetcher], max_batch_chars: int, max_entities_per_batch: int` | `object` | Incremental conversation -> memory-graph builder. |
 | [graph_store.py](graph_store.py#L112) | `GraphStore` | `None` | `object` | In-memory entity-relation graph with temporal + provenance metadata. |
-| [handler.py](handler.py#L58) | `GraphContextHandler` | `compacting_fetcher: CompactionFetcher, extraction_fetcher: Optional[ExtractionFetcher], query_fetcher: Optional[ExtractionFetcher], store: Optional[GraphStore], retriever_config: Optional[RetrievalConfig], retrieval_trigger: str, graph_update_every: int, max_context_threshold: int, compaction_output_max_tokens: int, graph_save_suffix: str, storage: ContextStorage \| None, keep_recent: int` | `ContextHandler` | A context handler with an entity-relation long-term memory graph. |
+| [handler.py](handler.py#L63) | `GraphContextHandler` | `compacting_fetcher: CompactionFetcher, extraction_fetcher: Optional[ExtractionFetcher], query_fetcher: Optional[ExtractionFetcher], store: Optional[GraphStore], retriever_config: Optional[RetrievalConfig], retrieval_trigger: str, graph_update_every: int, max_context_threshold: int, compaction_output_max_tokens: int, graph_save_suffix: str, storage: ContextStorage \| None, keep_recent: int` | `ContextHandler` | A context handler with an entity-relation long-term memory graph. |
 | [models.py](models.py#L15) | `EntityNode` | `id: str, name: str, entity_type: str, aliases: list[str], summary: str, first_seen: int, last_seen: int, freq: int, embedding: Optional[list[float]]` | `object` | A single entity in the memory graph. |
 | [models.py](models.py#L61) | `RelationEdge` | `source_id: str, target_id: str, relation: str, weight: float, first_seen: int, last_seen: int, valid: bool, evidence: list[int]` | `object` | A relation between two entities with temporal attributes. |
 | [models.py](models.py#L109) | `CommunitySummary` | `level: int, community_id: str, summary: str, member_entity_ids: list[str], source_timelines: list[int]` | `object` | Summary of one community (cluster) of the memory graph. |
