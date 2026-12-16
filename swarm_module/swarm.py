@@ -181,11 +181,26 @@ class AgentSwarm:
     # Dynamic mutation  —  thread-safe, usable during run()
     # ------------------------------------------------------------------
 
+    def set_agent_identity(self, agent_name, **facts):
+        self._graph.set_agent_identity(agent_name, **facts)
+
+    def task_history_snapshot(self):
+        return self._graph.task_history_snapshot()
+
+    def restore_task_history(self, snapshot):
+        self._graph.restore_task_history(snapshot)
+
+    def set_execution_id(self, execution_id):
+        self._graph.execution_id = execution_id
+
+    def rollback_task(self, agent_name: str) -> dict[str, str]:
+        return self._graph.rollback_task(agent_name)
+
     def dynamic_add_agent(
-        self, agent_name: str, agent_instance: Agent,
+        self, agent_name: str, agent_instance: Agent, *, created_by: str | None = None,
     ) -> str:
         """Dynamically register an ``Agent`` instance during execution."""
-        return self._graph.dynamic_add_agent(agent_name, agent_instance)
+        return self._graph.dynamic_add_agent(agent_name, agent_instance, created_by=created_by)
 
     def dispatch_task(
         self,
@@ -198,6 +213,8 @@ class AgentSwarm:
         expected_artifacts: Iterable[str] = (),
         task_id: str = "",
         plan_task_id: str = "",
+        dispatched_by: str | None = None,
+        created_by: str | None = None,
     ) -> TaskAssignment:
         """Create and immediately schedule a task-addressed subagent.
 
@@ -224,6 +241,7 @@ class AgentSwarm:
             expected_artifacts=expected_artifacts,
             task_id=task_id,
             plan_task_id=plan_task_id,
+            dispatched_by=dispatched_by, created_by=created_by,
         )
 
     def task_id_for_agent(self, agent_name: str) -> str:
@@ -267,6 +285,8 @@ class AgentSwarm:
         expected_artifacts: Iterable[str] = (),
         task_id: str = "",
         plan_task_id: str = "",
+        dispatched_by: str | None = None,
+        created_by: str | None = None,
     ) -> TaskAssignment:
         """Reactivate one terminal dispatched worker with a new task record.
 
@@ -290,6 +310,7 @@ class AgentSwarm:
             expected_artifacts=expected_artifacts,
             task_id=task_id,
             plan_task_id=plan_task_id,
+            dispatched_by=dispatched_by, created_by=created_by,
         )
 
     def report_task(

@@ -33,6 +33,11 @@ class GraphNodeView:
     kind: str
     dynamic: bool
     parent: str | None
+    origin: str = "unknown"
+    created_by: str | None = None
+    participation: str = "unknown"
+    dispatched_by: str | None = None
+    task_id: str | None = None
 
     def to_json(self) -> JsonObject:
         """Return the wire form consumed by the graph projection."""
@@ -41,6 +46,9 @@ class GraphNodeView:
             "kind": self.kind,
             "dynamic": self.dynamic,
             "parent": self.parent,
+            "origin": self.origin, "created_by": self.created_by,
+            "participation": self.participation, "dispatched_by": self.dispatched_by,
+            "reply_to": self.parent, "task_id": self.task_id,
         }
 
 
@@ -104,6 +112,7 @@ class SwarmViewSnapshot:
     assignments: dict[str, str]
     task_states: dict[str, str]
     node_states: dict[str, GraphNodeState]
+    tasks: tuple[JsonObject, ...] = ()
 
     def to_json(self) -> JsonObject:
         """Return the JSON-safe mapping accepted by the host projection."""
@@ -113,6 +122,8 @@ class SwarmViewSnapshot:
             name: record.to_json() for name, record in self.node_states.items()
         }
         return {
+            "schema_version": 2,
+            "tasks": list(self.tasks),
             "nodes": [node.to_json() for node in self.nodes],
             "edges": [edge.to_json() for edge in self.edges],
             "max_concurrency_agents": self.max_concurrency_agents,
@@ -138,12 +149,15 @@ class GraphSpecNode:
     name: str
     kind: str
     spec: JsonObject | None = None
+    identity: JsonObject | None = None
 
     def to_json(self) -> JsonObject:
         """Return the persisted node object."""
         payload: JsonObject = {"name": self.name, "kind": self.kind}
         if self.spec is not None:
             payload["spec"] = self.spec
+        if self.identity is not None:
+            payload["identity"] = self.identity
         return payload
 
 
@@ -351,7 +365,7 @@ def _spec_node(value: JsonValue, index: int) -> GraphSpecNode:
     """Decode one persisted node entry."""
     where = f"graph snapshot.nodes[{index}]"
     raw = _mapping(value, where)
-    _reject_unknown(raw, {"name", "kind", "spec"}, where)
+    _reject_unknown(raw, {"name", "kind", "spec", "identity"}, where)
     kind = _text(raw.get("kind"), f"{where}.kind")
     if kind not in {"agent", "routing"}:
         raise ValueError(f"{where}.kind is not supported: {kind}")
@@ -363,6 +377,7 @@ def _spec_node(value: JsonValue, index: int) -> GraphSpecNode:
         name=_text(raw.get("name"), f"{where}.name"),
         kind=kind,
         spec=spec,
+        identity=None if raw.get("identity") is None else _mapping(raw["identity"], f"{where}.identity"),
     )
 
 

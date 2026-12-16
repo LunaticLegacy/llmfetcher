@@ -72,6 +72,8 @@ from queue import Empty, SimpleQueue
 from typing import Any, Callable, Iterable, Mapping, cast
 from uuid import uuid4
 
+from dataclasses import asdict
+from ..identity import AgentIdentity
 from ...agent import Agent, AgentRunControl, AgentRunStopped
 from ...context_handlers import ContextHandlerLinear
 from ...events import ExecutionEvent, ExecutionHook
@@ -209,6 +211,8 @@ class ExecutionGraph:
         self._task_by_agent: dict[str, str] = {}
         self._task_by_id: dict[str, str] = {}
         self._node_states: dict[str, GraphNodeState] = {}
+        self._identities: dict[str, AgentIdentity] = {}
+        self.execution_id: str | None = None
         self._dynamic_ready: SimpleQueue[str] = SimpleQueue()
 
         # Topology mutations are short and independent from Agent execution.
@@ -279,7 +283,8 @@ class ExecutionGraph:
                         raise GraphPersistenceError(f"Missing Agent instance for {name!r}")
                     nodes.append(
                         GraphSpecNode(
-                            name=name, kind="agent", spec=serializer(name, agent)
+                            name=name, kind="agent", spec=serializer(name, agent),
+                            identity=self._identities.get(name, AgentIdentity()).to_json()
                         )
                     )
             custom_mappers = set(self._mappers) - set(self._declarative_mappers)
@@ -397,6 +402,7 @@ class ExecutionGraph:
                         raise ValueError(f"Agent node {node.name!r} has no spec")
                     if not graph.add_agent(node.name, resolver(node.name, node.spec)):
                         raise ValueError(f"Duplicate node {node.name}")
+                    graph.set_agent_identity(node.name, **(node.identity or {}))
                 else:
                     callback_id = snapshot.callbacks.routers.get(node.name)
                     if callback_id is None:
@@ -467,51 +473,74 @@ class ExecutionGraph:
                 return False
             return True
 
-    def view_snapshot(self) -> SwarmViewSnapshot:
-        """Return a JSON-safe live topology view without executable objects.
-
-        The view is deliberately distinct from :meth:`to_snapshot`: it is
-        safe to call while a graph is running and contains only the data a UI
-        needs to draw nodes, hierarchy, edges, assignments, and current task states.
-
-        Returns:
-            Typed snapshot of nodes, edges, the concurrency limit, task
-            assignments, and TaskBus states. Node entries never contain Agent
-            instances, credentials, prompts, or tool handlers.
-        """
+    def set_agent_identity(self, agent_name: str, *, origin="unknown", created_by=None, participation="workflow") -> None:
+        """Restore explicit facts without changing scheduling or task state."""
+        identity = AgentIdentity(origin, created_by, participation)
         with self._topology_lock:
-            task_parents: dict[str, str] = {}
-            for task_id, agent_name in self._task_by_id.items():
-                try:
-                    task_parents[agent_name] = self.task_bus.get_assignment(task_id).reply_to
-                except KeyError:
-                    # A task can disappear between topology and mailbox reads.
-                    # The graph view remains useful without that optional parent.
-                    continue
-            nodes = tuple(
-                GraphNodeView(
-                    id=name,
-                    kind="routing" if name in self._routing_nodes else "agent",
-                    dynamic=name in self._task_by_agent,
-                    parent=task_parents.get(name),
-                )
-                for name in sorted(self.agent_dict)
-            )
-            edges = tuple(
-                GraphEdgeView(source=source, target=target, kind="dependency")
-                for source in sorted(self._successors)
-                for target in sorted(self._successors[source])
-            )
-            assignments = dict(self._task_by_id)
-            node_states = dict(self._node_states)
-        return SwarmViewSnapshot(
-            nodes=nodes,
-            edges=edges,
-            max_concurrency_agents=self.max_concurrency_agents,
-            assignments=assignments,
-            task_states=self.task_bus.task_states(),
-            node_states=node_states,
-        )
+            if agent_name not in self.agent_dict:
+                raise KeyError(agent_name)
+            self._identities[agent_name] = identity
+
+    def task_history_snapshot(self):
+        """Copy immutable task history for the host's atomic durable mirror."""
+        return self.task_bus.to_snapshot()
+
+    def restore_task_history(self, snapshot):
+        """Restore audit/mailboxes; interrupted work is never rescheduled."""
+        import copy
+        snapshot = copy.deepcopy(snapshot)
+        snapshot["task_states"] = {
+            key: "interrupted" if state == "running" else "cancelled" if state == "queued" else state
+            for key, state in snapshot.get("task_states", {}).items()
+        }
+        bus = TaskBus.from_snapshot(snapshot)
+        with self._topology_lock:
+            self.task_bus = bus
+            self._task_by_id = {row["id"]: row["recipient"] for row in snapshot.get("assignments", [])}
+            self._task_by_agent = {}
+            for row in snapshot.get("assignments", []):
+                name = row["recipient"]
+                identity = self._identities.get(name)
+                if name in self.agent_dict and identity and identity.participation == "task":
+                    self._task_by_agent[name] = row["id"]
+
+    def _validate_report_target(self, agent_name, reply_to):
+        if reply_to == agent_name or reply_to not in self.agent_dict or reply_to in self._routing_nodes:
+            raise ValueError("reply_to must identify another existing Agent")
+        cursor = reply_to
+        seen = {agent_name}
+        states = self.task_bus.task_states()
+        while cursor:
+            if cursor in seen:
+                raise ValueError("active report relation would form a cycle")
+            seen.add(cursor)
+            task_id = self._task_by_agent.get(cursor)
+            if not task_id or states.get(task_id) not in {"queued", "running"}:
+                break
+            cursor = self.task_bus.get_assignment(task_id).reply_to
+
+    def view_snapshot(self) -> SwarmViewSnapshot:
+        """Expose explicit current topology and separate immutable task audit."""
+        with self._topology_lock:
+            history = self.task_bus.to_snapshot()
+            reports = {row["task_id"]: row for row in history["reports"]}
+            tasks = tuple({**row, "state": history["task_states"].get(row["id"]),
+                           "report": reports.get(row["id"])} for row in history["assignments"])
+            nodes = []
+            for name in sorted(self.agent_dict):
+                task_id = self._task_by_agent.get(name)
+                task = self.task_bus.get_assignment(task_id) if task_id else None
+                identity = self._identities.get(name, AgentIdentity())
+                nodes.append(GraphNodeView(
+                    id=name, kind="routing" if name in self._routing_nodes else "agent",
+                    dynamic=identity.origin == "runtime", parent=task.reply_to if task else None,
+                    origin=identity.origin, created_by=identity.created_by, participation=identity.participation,
+                    dispatched_by=task.dispatched_by if task else None, task_id=task_id))
+            edges = tuple(GraphEdgeView(source=source, target=target, kind="dependency")
+                          for source in sorted(self._successors) for target in sorted(self._successors[source]))
+            return SwarmViewSnapshot(nodes=tuple(nodes), edges=edges,
+                max_concurrency_agents=self.max_concurrency_agents, assignments=dict(self._task_by_id),
+                task_states=dict(history["task_states"]), node_states=dict(self._node_states), tasks=tasks)
 
     def finalize_tasks(self) -> dict[str, str]:
         """Close every unfinished dynamic task after the scheduler stops.
@@ -631,6 +660,11 @@ class ExecutionGraph:
         if not state:
             return
         with self._topology_lock:
+            if agent_name not in self.agent_dict:
+                # A dynamically removed node must not resurrect orphan UI
+                # state through late lifecycle events. Task audit records
+                # remain in the TaskBus and _task_by_id.
+                return
             task_id = self._task_by_agent.get(agent_name, "")
             self._node_states[agent_name] = GraphNodeState(
                 state=state,
@@ -695,6 +729,7 @@ class ExecutionGraph:
         with self._topology_lock:
             if agent_name in self.agent_dict:
                 return False
+            self._identities[agent_name] = AgentIdentity("blueprint")
             self.agent_dict[agent_name] = agent_instance
             self._successors[agent_name] = set()
             self._predecessors[agent_name] = set()
@@ -773,6 +808,7 @@ class ExecutionGraph:
             self._router_scopes.pop(agent_name, None)
             self._routing_nodes.discard(agent_name)
             self._node_states.pop(agent_name, None)
+            self._identities.pop(agent_name, None)
             return True
 
     # ------------------------------------------------------------------
@@ -981,6 +1017,8 @@ class ExecutionGraph:
         expected_artifacts: Iterable[str] = (),
         task_id: str = "",
         plan_task_id: str = "",
+        dispatched_by: str | None = None,
+        created_by: str | None = None,
     ) -> TaskAssignment:
         """Create a worker, deliver an explicit task, and queue it to run.
 
@@ -1007,6 +1045,7 @@ class ExecutionGraph:
             ValueError: If the Agent name already exists or task fields are invalid.
         """
         with self._topology_lock:
+            self._validate_report_target(agent_name, reply_to)
             if agent_name in self.agent_dict:
                 raise ValueError(f"Agent {agent_name!r} 已存在")
             assignment = self.task_bus.create_assignment(
@@ -1017,7 +1056,9 @@ class ExecutionGraph:
                 expected_artifacts=expected_artifacts,
                 task_id=task_id,
                 plan_task_id=plan_task_id,
+                dispatched_by=dispatched_by, execution_id=self.execution_id,
             )
+            self._identities[agent_name] = AgentIdentity("runtime", created_by if created_by is not None else dispatched_by, "task")
             self.agent_dict[agent_name] = agent_instance
             self._successors[agent_name] = set()
             self._predecessors[agent_name] = set()
@@ -1042,6 +1083,8 @@ class ExecutionGraph:
             f"Task {assignment.id} dispatched to {agent_name}",
             data={
                 "task_id": assignment.id,
+                "identity": self._identities.get(agent_name, AgentIdentity()).to_json(),
+                "task": {**asdict(assignment), "state": "queued", "report": None},
                 "reply_to": assignment.reply_to,
                 "objective": assignment.objective,
                 "plan_task_id": assignment.plan_task_id,
@@ -1067,6 +1110,33 @@ class ExecutionGraph:
                 raise KeyError(f"Agent {agent_name!r} has no task assignment")
             return task_id
 
+    def rollback_task(self, agent_name: str) -> dict[str, str]:
+        """Close one unpublished task without manufacturing a report.
+
+        Used when host-side dispatch rollback removes a freshly created worker.
+        Existing terminal tasks are left unchanged.
+        """
+        with self._topology_lock:
+            task_id = self._task_by_agent.get(agent_name)
+            if not task_id:
+                return {}
+            try:
+                assignment = self.task_bus.get_assignment(task_id)
+            except KeyError:
+                return {}
+            current = self.task_bus.task_states().get(task_id)
+            terminal = "interrupted" if current == "running" else "cancelled"
+            changed = self.task_bus.set_terminal_state(task_id, terminal)
+            plan_task_id = assignment.plan_task_id
+        if changed:
+            self._emit(
+                "graph", agent_name, "task:finalized",
+                f"Task {task_id} rolled back as {terminal}",
+                data={"task_id": task_id, "state": terminal, "plan_task_id": plan_task_id},
+            )
+            return {task_id: terminal}
+        return {}
+
     def redispatch_task(
         self,
         *,
@@ -1077,6 +1147,8 @@ class ExecutionGraph:
         expected_artifacts: Iterable[str] = (),
         task_id: str = "",
         plan_task_id: str = "",
+        dispatched_by: str | None = None,
+        created_by: str | None = None,
     ) -> TaskAssignment:
         """Assign a fresh task to an existing terminal dispatched worker.
 
@@ -1104,6 +1176,7 @@ class ExecutionGraph:
         """
         terminal_states = {"completed", "failed", "interrupted", "cancelled"}
         with self._topology_lock:
+            self._validate_report_target(agent_name, reply_to)
             agent = self.agent_dict.get(agent_name)
             previous_task_id = self._task_by_agent.get(agent_name)
             if agent is None or not previous_task_id:
@@ -1125,6 +1198,7 @@ class ExecutionGraph:
                 expected_artifacts=expected_artifacts,
                 task_id=task_id,
                 plan_task_id=plan_task_id,
+                dispatched_by=dispatched_by, execution_id=self.execution_id,
             )
             # Keep the old task-id mapping for audit/history while making
             # report_task and the scheduler resolve this new assignment.
@@ -1144,6 +1218,8 @@ class ExecutionGraph:
             f"Task {assignment.id} redispatched to {agent_name}",
             data={
                 "task_id": assignment.id,
+                "identity": self._identities.get(agent_name, AgentIdentity()).to_json(),
+                "task": {**asdict(assignment), "state": "queued", "report": None},
                 "previous_task_id": previous_task_id,
                 "reply_to": assignment.reply_to,
                 "objective": assignment.objective,
@@ -1224,6 +1300,7 @@ class ExecutionGraph:
         self,
         agent_name: str,
         agent_instance: Agent,
+        *, created_by: str | None = None,
     ) -> str:
         """Register an Agent node while a graph run is active.
 
@@ -1238,6 +1315,7 @@ class ExecutionGraph:
             if agent_name in self.agent_dict:
                 return f"Error: agent '{agent_name}' already exists"
 
+            self._identities[agent_name] = AgentIdentity("runtime", created_by)
             self.agent_dict[agent_name] = agent_instance
             self._successors[agent_name] = set()
             self._predecessors[agent_name] = set()
@@ -1245,7 +1323,7 @@ class ExecutionGraph:
             self._attach_agent_events(agent_instance)
 
         self._emit("graph", agent_name, "dynamic:add_agent",
-                    f"Agent '{agent_name}' created")
+                    f"Agent '{agent_name}' created", data={"identity": self._identities[agent_name].to_json()})
         return f"Agent '{agent_name}' created"
 
     def dynamic_remove_agent(self, agent_name: str) -> str:
@@ -1269,7 +1347,10 @@ class ExecutionGraph:
             self._routers.pop(agent_name, None)
             self._router_scopes.pop(agent_name, None)
             self._routing_nodes.discard(agent_name)
+            self._node_states.pop(agent_name, None)
+            self._identities.pop(agent_name, None)
 
+            self._emit("graph", agent_name, "dynamic:remove_agent", f"Agent '{agent_name}' removed")
             return f"Agent '{agent_name}' removed"
 
     def dynamic_add_connection(self, source: str, target: str) -> str:
@@ -1982,7 +2063,7 @@ class ExecutionGraph:
         return (
             f"Quest ID: {assignment.id}\n"
             f"Target: {assignment.objective}\n"
-            f"Assigner: {handoff}\n"
+            f"Coordinator handoff: {handoff}\n"
             f"Expected artifact: {artifact_text}\n\n"
             "After finishing your job, a call for tool report_task for structured abstract, evidence, reference for artifact and problems needs to solve SHOULD be done."
         )

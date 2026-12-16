@@ -388,7 +388,7 @@ def create_swarm_tools(
         )
         agent.add_tools(_bind_tools_for_worker(name, agent))
 
-        return swarm.dynamic_add_agent(name, agent)
+        return swarm.dynamic_add_agent(name, agent, created_by=coordinator_name)
 
     def _dispatch_subagent(
         name: str = "", system_prompt: str = "", objective: str = "",
@@ -480,6 +480,7 @@ def create_swarm_tools(
             expected_artifacts=list(specification.expected_artifacts),
             task_id=task_id,
             plan_task_id=specification.plan_task_id,
+            dispatched_by=coordinator_name,
         )
 
     def _dispatch_subagents(assignments: list[Mapping[str, object]] | None = None, expected_count: int = 0) -> str:
@@ -577,6 +578,7 @@ def create_swarm_tools(
                 reply_to=specification.reply_to,
                 expected_artifacts=list(specification.expected_artifacts),
                 plan_task_id=specification.plan_task_id,
+                dispatched_by=coordinator_name,
             )
         except (KeyError, ValueError) as exc:
             return f"Error: {exc}"

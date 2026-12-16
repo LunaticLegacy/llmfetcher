@@ -60,6 +60,8 @@ class TaskAssignment:
     expected_artifacts: tuple[str, ...]
     created_at: float
     plan_task_id: str = ""
+    dispatched_by: str | None = None
+    execution_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +137,8 @@ class TaskBus:
         expected_artifacts: Iterable[str] = (),
         task_id: str = "",
         plan_task_id: str = "",
+        dispatched_by: str | None = None,
+        execution_id: str | None = None,
     ) -> TaskAssignment:
         """Create and enqueue one immutable subagent work package.
 
@@ -168,6 +172,8 @@ class TaskBus:
             expected_artifacts=tuple(str(item).strip() for item in expected_artifacts if str(item).strip()),
             created_at=time.time(),
             plan_task_id=plan_task_id.strip(),
+            dispatched_by=dispatched_by,
+            execution_id=execution_id,
         )
         with self._condition:
             if assignment.id in self._assignments:
@@ -493,6 +499,8 @@ class TaskBus:
                     expected_artifacts=tuple(str(value) for value in item.get("expected_artifacts", [])),
                     created_at=float(item["created_at"]),
                     plan_task_id=str(item.get("plan_task_id", "")),
+                    dispatched_by=item.get("dispatched_by"),
+                    execution_id=item.get("execution_id"),
                 )
                 for item in assignments
             }
