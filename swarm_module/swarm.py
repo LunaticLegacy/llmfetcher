@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..agent import Agent, AgentRunControl
 from ..events import ExecutionHook
+from ..llm_types import JsonObject
 from .execution_graph import (
     AgentResolver,
     CallbackResolver,
@@ -20,6 +21,7 @@ from .execution_graph import (
     MapperFn,
     RouterFn,
 )
+from .snapshots import SwarmViewSnapshot
 from .task_bus import TaskAssignment, TaskReport
 
 
@@ -71,7 +73,7 @@ class AgentSwarm:
         self,
         path: str | Path,
         *,
-        agent_serializer: Callable[[str, Agent], dict[str, Any]] | None = None,
+        agent_serializer: Callable[[str, Agent], JsonObject] | None = None,
         callback_serializer: CallbackSerializer | None = None,
     ) -> Path:
         """Persist a quiescent Swarm through its execution-graph snapshot.
@@ -393,12 +395,12 @@ class AgentSwarm:
         """
         return self._graph.remove_hook(hook)
 
-    def view_snapshot(self) -> dict[str, Any]:
+    def view_snapshot(self) -> SwarmViewSnapshot:
         """Return a safe, UI-oriented snapshot of the active graph topology.
 
         Returns:
-            JSON-compatible node, edge, assignment, and task-state data from
-            the underlying :class:`ExecutionGraph`.
+            Typed node, edge, assignment, and task-state snapshot from the
+            underlying :class:`ExecutionGraph`.
         """
         return self._graph.view_snapshot()
 
@@ -512,6 +514,7 @@ class AgentSwarm:
         max_rounds: int | None = None,
         control: AgentRunControl | None = None,
         target_agent: str | None = None,
+        entry_agent: str | None = None,
     ) -> dict[str, Any]:
         """Execute the graph with an optional cooperative Agent control.
 
@@ -522,6 +525,8 @@ class AgentSwarm:
             control: Optional stop and steering source shared by graph Agents.
             target_agent: When set, run only this named Agent and do not
                 activate its graph neighbours.  ``None`` runs the workflow.
+            entry_agent: When set, use only this Agent as the initial root
+                while keeping normal successor activation and dynamic dispatch.
 
         Returns:
             Mapping of agent name to its raw output; a failed agent maps to an
@@ -534,7 +539,7 @@ class AgentSwarm:
         try:
             return self._graph.run(
                 message, max_rounds=max_rounds, control=control,
-                target_agent=target_agent,
+                target_agent=target_agent, entry_agent=entry_agent,
             )
         finally:
             self._graph.finalize_tasks()

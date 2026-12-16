@@ -25,16 +25,37 @@ from __future__ import annotations
 import json
 import copy
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence, cast
 import uuid
 
-from ..context_handlers.base import ContextHandler
+from ..context_handlers.base import ContextHandler, checkpoint_lock
+from ..context_handlers.composer import (
+    ContextBlock,
+    ContextBlockSource,
+    ContextPosition,
+    ContextSnapshot,
+)
 from ..context_handlers.archive_retrieval import ArchiveRetrievalConfig, retrieve_archive
 from ..context_handlers.linear import CompactionFetcher, ContextHandlerLinear
-from ..multimodal import ImageToolResult, UserMessage, validate_images
-from ..llm_types import LLMContext, LLMOutput
+from ..context_handlers.linear.assembly import ContextAssembler
+from ..context_handlers.storage import ContextStorage
+from ..multimodal import UserMessage, validate_images
+from ..llm_types import (
+    AssistantContextItem,
+    AssistantTurnInput,
+    ContextItem,
+    ContextItemId,
+    RequestMessage,
+    ToolCallRecord,
+    ToolResultId,
+    ToolResultInput,
+    ToolResultRecord,
+    UserContextItem,
+)
+from ..execution.control import ExecutionController
 from .builder import ExtractionFetcher, GraphBuilder
 from .graph_store import GraphStore
+from .projection import ContextGraphProjection
 from .retriever import GraphRetriever, GraphRetrievalResult, RetrievalConfig
 from ..usage_ledger import UsageRecord
 
@@ -55,18 +76,22 @@ class GraphContextHandler(ContextHandler):
             omitted.
         retriever_config: Optional :class:`RetrievalConfig` for the hybrid
             retrieval weights / limits.
-        retrieval_trigger: ``"first_message"`` (default), ``"every_message"``
+        retrieval_trigger: ``"every_message"`` (default), ``"first_message"``
             (refresh for every user turn), ``"auto"`` (re-retrieve after
             compaction), or ``"manual"`` (explicit :meth:`retrieve` calls
             only).
         graph_update_every: Flush the pending messages into the graph after
-            this many user/assistant messages (default 3).
+            this many user/assistant messages (default 2).
         max_context_threshold: Character threshold that triggers linear
             context compaction (forwarded to the linear handler).
         compaction_output_max_tokens: Maximum completion tokens requested
             from the compactor (forwarded to the linear handler).
         graph_save_suffix: Suffix appended to the context file path when
             persisting the graph (default ``".graph.json"``).
+        storage: Optional durable row store for the composed linear handler;
+            defaults to its SQLite implementation.
+        keep_recent: Default number of newest active entries the composed
+            linear handler keeps verbatim during compaction (forwarded).
     """
 
     def __init__(
@@ -77,17 +102,21 @@ class GraphContextHandler(ContextHandler):
         query_fetcher: Optional[ExtractionFetcher] = None,
         store: Optional[GraphStore] = None,
         retriever_config: Optional[RetrievalConfig] = None,
-        retrieval_trigger: str = "first_message",
-        graph_update_every: int = 3,
+        retrieval_trigger: str = "every_message",
+        graph_update_every: int = 2,
         max_context_threshold: int = 262144,
         compaction_output_max_tokens: int = 8192,
         graph_save_suffix: str = ".graph.json",
+        storage: ContextStorage | None = None,
+        keep_recent: int = 0,
     ) -> None:
         super().__init__()
         self.linear = ContextHandlerLinear(
             compacting_fetcher,
             max_context_threshold=max_context_threshold,
             compaction_output_max_tokens=compaction_output_max_tokens,
+            storage=storage,
+            keep_recent=keep_recent,
         )
         self.store = store if store is not None else GraphStore()
         self.builder = GraphBuilder(self.store, fetcher=extraction_fetcher)
@@ -111,7 +140,12 @@ class GraphContextHandler(ContextHandler):
         self._message_count = 0
         self._compaction_generation = 0              # incremented on compact()
         self._last_retrieved_gen = 0
-        self._pending: list[LLMContext] = []         # messages awaiting ingest
+        self._pending: list[ContextItem] = []        # items awaiting ingest
+        # Complete results the pending assistant items reference.  Graph
+        # extraction renders a bounded summary of these records, so useful
+        # file/command evidence reaches the prompt without the pending item
+        # embedding it.
+        self._pending_results: dict[str, ToolResultRecord] = {}
 
     @property
     def has_retrieved(self) -> bool:
@@ -193,6 +227,37 @@ class GraphContextHandler(ContextHandler):
         self._last_retrieved_gen = self._compaction_generation
         return result
 
+    def graph_projection(self) -> ContextGraphProjection:
+        """Return the console projection of this Agent's entity graph.
+
+        ``stale`` is reported from the linear editing state so a graph that no
+        longer matches an edited transcript is visible instead of implied.
+        """
+        return ContextGraphProjection.from_state(
+            self.store.to_state(),
+            stale=bool(self.linear.context_editing.get("graph_stale")),
+        )
+
+    def compact(
+        self,
+        *,
+        controller: ExecutionController | None = None,
+        keep_recent: int | None = None,
+    ) -> bool:
+        """Compact the linear context and flush pending graph evidence.
+
+        Args:
+            controller: Optional cancellation source for the compaction call.
+            keep_recent: Number of newest active entries the composed linear
+                handler keeps verbatim instead of summarising; ``None`` uses
+                that handler's configured default.
+        """
+        compacted = self.linear.compact(controller=controller, keep_recent=keep_recent)
+        if compacted:
+            self._compaction_generation += 1
+            self._flush_pending()
+        return compacted
+
     # -- ContextHandler interface -------------------------------------------
 
     def add_user_message(self, message: "str | UserMessage") -> None:
@@ -202,48 +267,79 @@ class GraphContextHandler(ContextHandler):
         preserved on the pending record so the durable linear history (and
         its checkpoint) never silently loses them.
         """
+        retrieval_query = str(message).strip()
+        if not retrieval_query:
+            retrieval_query = self._latest_user_query()
         timeline = self.linear._round + 1
-        self._pending.append(LLMContext(
-            role="user",
+        self._pending.append(UserContextItem(
+            item_id=ContextItemId.new(),
             timeline=timeline,
             content=str(message),
-            images=validate_images(message.images) if isinstance(message, UserMessage) else [],
+            images=(
+                tuple(validate_images(message.images))
+                if isinstance(message, UserMessage)
+                else ()
+            ),
         ))
         self.linear.add_user_message(message)
         self._message_count += 1
         if self._should_retrieve():
-            self.retrieve(str(message))
+            self.retrieve(retrieval_query)
 
     def add_assistant_message(
         self,
-        message: LLMOutput,
-        tool_results: Optional[dict[str, str]] = None,
+        turn: AssistantTurnInput,
+        tool_results: Sequence[ToolResultInput] = (),
         *,
-        usage: Optional[dict[str, int]] = None,
-        model_duration_ms: Optional[int] = None,
-        round_duration_ms: Optional[int] = None,
-        created_at: Optional[float] = None,
+        controller: ExecutionController | None = None,
     ) -> None:
         """Append an assistant output, detect compaction and flush the graph."""
         # Snapshot before the linear handler may compact the history.
         prev = (len(self.linear.messages), self.linear.abstract is not None)
         timeline = self.linear._round + 1
-        self._pending.append(LLMContext(
-            role=message.role,
+        # Keep tool results referenced by the graph-ingest record as well as
+        # on the linear transcript.  GraphBuilder renders a bounded summary
+        # of these records, so useful file/command evidence is available to
+        # extraction without copying unbounded tool output into the graph
+        # prompt.
+        results_by_call = {result.call_id: result for result in tool_results}
+        pending_calls: list[ToolCallRecord] = []
+        for call in turn.tool_calls:
+            result = results_by_call.get(call.call_id)
+            result_id: ToolResultId | None = None
+            if result is not None:
+                result_id = ToolResultId.new()
+                self._pending_results[result_id.value] = ToolResultRecord(
+                    result_id=result_id,
+                    call_id=result.call_id,
+                    tool_name=result.tool_name,
+                    output=result.output,
+                    images=tuple(result.images),
+                    ok=result.ok,
+                    duration_ms=result.duration_ms,
+                    created_at=result.created_at,
+                )
+            pending_calls.append(ToolCallRecord(
+                call_id=call.call_id,
+                name=call.name,
+                arguments=call.arguments,
+                result_id=result_id,
+            ))
+        self._pending.append(AssistantContextItem(
+            item_id=ContextItemId.new(),
             timeline=timeline,
-            content=message.content or "",
-            content_reasoning=message.reasoning_content or "",
-            usage=dict(usage or {}),
-            model_duration_ms=model_duration_ms,
-            round_duration_ms=round_duration_ms,
-            created_at=created_at,
+            content=turn.content or "",
+            reasoning=turn.reasoning or "",
+            tool_calls=tuple(pending_calls),
+            usage=turn.usage,
+            model_duration_ms=turn.model_duration_ms,
+            round_duration_ms=turn.round_duration_ms,
+            created_at=turn.created_at,
         ))
         self.linear.add_assistant_message(
-            message, tool_results,
-            usage=usage,
-            model_duration_ms=model_duration_ms,
-            round_duration_ms=round_duration_ms,
-            created_at=created_at,
+            turn,
+            tool_results,
+            controller=controller,
         )
         now = (len(self.linear.messages), self.linear.abstract is not None)
         compacted = prev[0] > 0 and now[0] == 0 and now[1]
@@ -252,16 +348,161 @@ class GraphContextHandler(ContextHandler):
         if compacted or len(self._pending) >= self.graph_update_every:
             self._flush_pending()
 
-    def build_messages(self) -> list[dict[str, Any]]:
-        """Build messages: graph memory block (user), then linear history."""
-        messages: list[dict[str, Any]] = []
+    def build_messages(self, *, system_prompt: str | None = None) -> list[RequestMessage]:
+        """Build messages in stable previous/graph/recent/current order.
+
+        The graph block is deliberately placed between older context and the
+        most recent completed assistant turn. The pending user turn remains
+        last, so the provider sees the current request after all supporting
+        context has been assembled.
+        """
+        messages: list[RequestMessage] = []
+        if system_prompt:
+            messages.append(RequestMessage(role="system", content=system_prompt))
+        previous, last_round, current_user = self._linear_message_sections()
+        messages.extend(self._render_items(
+            previous,
+            pending_resume=self.linear._pending_resume and not current_user,
+        ))
         retrieved_memory = "\n\n".join(
             block for block in (self._graph_memory, self._archive_memory) if block
         )
         if retrieved_memory:
-            messages.append({"role": "user", "content": retrieved_memory})
-        messages.extend(self.linear.build_messages())
+            messages.append(RequestMessage(role="user", content=retrieved_memory))
+        messages.extend(self._render_items(last_round, pending_resume=False))
+        messages.extend(self._render_items(current_user, pending_resume=False))
         return messages
+
+    def block_source_catalog(self) -> tuple[ContextBlockSource, ...]:
+        """Declare every graph section even when a section is empty.
+
+        ``GraphContextHandler`` overrides :meth:`build_blocks` with its
+        own ``graph.*`` sources, so the inherited single-source catalog
+        (``context_handler``) no longer describes what is emitted: a
+        saved order was shown as one phantom ``context_handler`` row and
+        the real ``graph.*`` slots had no declared position.
+
+        ``graph.memory``/``graph.archive`` are emitted only while
+        retrieval produced content, and ``graph.current_input``
+        disappears once compaction archives the active item, so the
+        catalog must declare them instead of inferring them from one
+        round's blocks.
+
+        Returns:
+            The five graph sections in emission order.
+        """
+        return (
+            ContextBlockSource("graph.previous", ContextPosition.PREVIOUS),
+            ContextBlockSource("graph.memory", ContextPosition.MEMORY),
+            ContextBlockSource("graph.archive", ContextPosition.MEMORY),
+            ContextBlockSource("graph.last_round", ContextPosition.LAST_ROUND),
+            ContextBlockSource("graph.current_input", ContextPosition.CURRENT_INPUT),
+        )
+
+    def build_blocks(self, snapshot: ContextSnapshot) -> list[ContextBlock]:
+        """Expose Graph context sections to the shared Composer.
+
+        The legacy ``build_messages`` method remains available for callers
+        that need a complete request. Composer-aware callers receive the
+        same sections with explicit ordering slots.
+        """
+        previous, last_round, current_user = self._linear_message_sections()
+        blocks: list[ContextBlock] = []
+
+        def add_items(
+            items: Sequence[ContextItem],
+            position: ContextPosition,
+            source: str,
+        ) -> None:
+            for message in self._render_items(items, pending_resume=False):
+                blocks.append(ContextBlock(
+                    role=message.role,
+                    content=message.content or "",
+                    source=source,
+                    position=position,
+                    message=message,
+                ))
+
+        def add_message(
+            message: RequestMessage,
+            position: ContextPosition,
+            source: str,
+        ) -> None:
+            blocks.append(ContextBlock(
+                role=message.role,
+                content=message.content or "",
+                source=source,
+                position=position,
+                message=message,
+            ))
+
+        add_items(previous, ContextPosition.PREVIOUS, "graph.previous")
+        if self._graph_memory:
+            add_message(
+                RequestMessage(role="user", content=self._graph_memory),
+                ContextPosition.MEMORY,
+                "graph.memory",
+            )
+        if self._archive_memory:
+            add_message(
+                RequestMessage(role="user", content=self._archive_memory),
+                ContextPosition.MEMORY,
+                "graph.archive",
+            )
+        add_items(last_round, ContextPosition.LAST_ROUND, "graph.last_round")
+        add_items(current_user, ContextPosition.CURRENT_INPUT, "graph.current_input")
+        return blocks
+
+    def _render_items(
+        self,
+        items: Sequence[ContextItem],
+        *,
+        pending_resume: bool,
+    ) -> list[RequestMessage]:
+        """Render context items through the linear handler's assembler."""
+        assembled = ContextAssembler(self.linear).assemble(
+            items,
+            placement=self.linear.tool_result_placement,
+            pending_resume=pending_resume,
+        )
+        return list(assembled.messages)
+
+    def _linear_message_sections(
+        self,
+    ) -> tuple[list[ContextItem], list[ContextItem], list[ContextItem]]:
+        """Split linear context into previous, last assistant, and current user.
+
+        ``ContextHandlerLinear`` stores a flat timeline. GraphContext uses the
+        pending user turn as the current request and treats the newest stored
+        assistant entry as the completed last round, matching Sage's request
+        ordering without duplicating any linear entry.
+        """
+        current_timeline = next(
+            (item.timeline for item in reversed(self._pending) if item.kind == "user"),
+            None,
+        )
+        entries = list(self.linear.get_prev_messages())
+        current_user = [
+            item for item in entries
+            if item.kind == "user"
+            and current_timeline is not None
+            and item.timeline == current_timeline
+        ]
+        candidates = [
+            item for item in entries
+            if current_timeline is None or item.timeline != current_timeline
+        ]
+        last_assistant = next(
+            (item for item in reversed(candidates) if item.kind == "assistant"),
+            None,
+        )
+        last_round = [last_assistant] if last_assistant is not None else []
+        last_timeline = last_assistant.timeline if last_assistant is not None else None
+        previous = [
+            item for item in entries
+            if item.timeline != current_timeline and item.timeline != last_timeline
+        ]
+        return previous, last_round, current_user
 
     def save(self, path: str | Path) -> bool:
         """Save the conversation AND the companion graph file.
@@ -274,8 +515,12 @@ class GraphContextHandler(ContextHandler):
             ``True`` only when both the linear context and the graph were
             persisted successfully.
         """
-        self._flush_pending()
         target = Path(path)
+        with checkpoint_lock(target):
+            return self._save_locked(target)
+
+    def _save_locked(self, target: Path) -> bool:
+        self._flush_pending()
         generation = uuid.uuid4().hex
         graph_name = f"{target.name}{self.graph_save_suffix}.{generation}"
         graph_path = target.with_name(graph_name)
@@ -324,6 +569,8 @@ class GraphContextHandler(ContextHandler):
             "abstract": copy.deepcopy(self.linear.abstract),
             "messages": copy.deepcopy(self.linear.messages),
             "archive": copy.deepcopy(self.linear.archive),
+            "tool_results": dict(self.linear.tool_results),
+            "persisted_result_ids": set(self.linear._persisted_result_ids),
             "round": self.linear._round,
             "pending_resume": self.linear._pending_resume,
             "checkpoint_generation": self.linear.checkpoint_generation,
@@ -384,6 +631,16 @@ class GraphContextHandler(ContextHandler):
 
     # -- internal helpers --------------------------------------------------
 
+    def _archive_records(self) -> list[ContextItem]:
+        """Return the archived context items the linear handler owns.
+
+        The durable archive holds typed items whose tool calls carry result
+        references only. Archive retrieval resolves those references through
+        the linear handler's store, so a dangling reference raises instead of
+        shrinking the evidence silently.
+        """
+        return list(self.linear.archive)
+
     def _retrieve_archive_evidence(self, query: str) -> str:
         """Render small, provenance-labelled raw evidence for a new query.
 
@@ -394,7 +651,8 @@ class GraphContextHandler(ContextHandler):
         """
         result = retrieve_archive(
             query,
-            self.linear.archive,
+            self._archive_records(),
+            store=self.linear,
             config=ArchiveRetrievalConfig(max_results=3, max_chars_per_record=1_000),
         )
         if not result.evidence:
@@ -434,9 +692,21 @@ class GraphContextHandler(ContextHandler):
             return False
         return self._message_count >= 1
 
+    def _latest_user_query(self) -> str:
+        """Return the newest non-empty user turn for empty previews."""
+        for message in reversed(self.linear.messages):
+            if message.kind != "user":
+                continue
+            user = cast(UserContextItem, message)
+            content = user.content.strip()
+            if content:
+                return content
+        return ""
+
     def _flush_pending(self) -> None:
-        """Ingest buffered messages into the graph and clear the buffer."""
+        """Ingest buffered items into the graph and clear the buffer."""
         if not self._pending:
             return
-        self.builder.ingest(self._pending)
+        self.builder.ingest(self._pending, self._pending_results)
         self._pending = []
+        self._pending_results = {}

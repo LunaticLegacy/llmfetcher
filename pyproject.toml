@@ -13,7 +13,8 @@ authors = [
 ]
 dependencies = [
     "openai>=1.0.0",
-    "anthropic>=0.100.0",
+    "websockets>=13.0",
+    "anthropic==1.8.0",
     "litellm>=1.0.0",
     "markdown-it-py",
     "networkx",
@@ -26,15 +27,20 @@ llmfetcher = "llmfetcher.cli:main"
 package-dir = {llmfetcher = "."}
 packages = [
     "llmfetcher",
+    "llmfetcher.agent",
     "llmfetcher.context_handlers",
+    "llmfetcher.context_handlers.linear",
+    "llmfetcher.context_handlers.sage",
     "llmfetcher.execution",
     "llmfetcher.fetcher_handlers",
     "llmfetcher.graph_memory",
+    "llmfetcher.llm_types",
     "llmfetcher.memory",
     "llmfetcher.rag_module",
     "llmfetcher.rag_module.knowledge",
     "llmfetcher.rag_module_tlb",
     "llmfetcher.swarm_module",
+    "llmfetcher.swarm_module.execution_graph",
     "llmfetcher.tools",
 ]
 

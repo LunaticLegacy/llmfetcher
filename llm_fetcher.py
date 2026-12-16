@@ -15,15 +15,17 @@ from __future__ import annotations
 
 import asyncio
 import time
+from math import isfinite
 from typing import (
-    Any,
-    AsyncGenerator,
     Generator,
     Dict,
     Callable,
     List,
     Optional,
+    Protocol,
     Sequence,
+    cast,
+    runtime_checkable,
 )
 
 from .llm_types import (
@@ -34,7 +36,9 @@ from .llm_types import (
     LLMBackendError,
     LLMRequestCancelled,
     JsonObject,
+    JsonValue,
     RemoteRequestSnapshot,
+    RequestMessage,
     TokenUsage,
 )
 
@@ -45,9 +49,54 @@ from .fetcher_handlers import (
     LLMBackendHandler,
 )
 
-from .context_handlers import ContextHandler
+from .context_handlers import ContextHandler, ContextComposer, ContextSnapshot
 from .execution import ExecutionController, StopMode
 
+
+_USAGE_FIELDS = (
+    "input_tokens", "output_tokens", "total_tokens",
+    "prompt_tokens", "completion_tokens", "cached_tokens",
+    "cache_read_input_tokens", "cache_creation_input_tokens",
+    "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+    "reasoning_tokens",
+)
+
+
+@runtime_checkable
+class _ModelDumpable(Protocol):
+    """A provider payload that can render itself as a plain mapping."""
+
+    def model_dump(self) -> object: ...
+
+
+def _json_value(value: object) -> JsonValue | None:
+    """Return a JSON value, or ``None`` when the provider value is not JSON."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if isfinite(value) else None
+    if isinstance(value, list):
+        items: list[JsonValue] = []
+        for item in cast("list[object]", value):
+            parsed = _json_value(item)
+            if parsed is not None:
+                items.append(parsed)
+        return items
+    if isinstance(value, dict):
+        return _json_fields(cast("dict[object, object]", value))
+    return None
+
+
+def _json_fields(value: object) -> dict[str, JsonValue]:
+    """Project an untrusted provider mapping onto JSON-safe fields."""
+    if not isinstance(value, dict):
+        return {}
+    fields: dict[str, JsonValue] = {}
+    for key, item in cast("dict[object, object]", value).items():
+        parsed = _json_value(item)
+        if isinstance(key, str) and parsed is not None:
+            fields[key] = parsed
+    return fields
 
 
 class StreamUsageCapture:
@@ -68,34 +117,32 @@ class StreamUsageCapture:
     __slots__ = ("_fields",)
 
     def __init__(self) -> None:
-        self._fields: dict[str, Any] = {}
+        self._fields: dict[str, JsonValue] = {}
 
-    def merge(self, raw_usage: Any) -> None:
+    def merge(self, raw_usage: object) -> None:
         """Merge one raw usage payload (dict or provider object)."""
         if raw_usage is None:
             return
         if isinstance(raw_usage, dict):
-            fields = raw_usage
-        elif hasattr(raw_usage, "model_dump"):
-            dumped = raw_usage.model_dump()
-            fields = dumped if isinstance(dumped, dict) else {}
+            fields = _json_fields(cast("dict[object, object]", raw_usage))
+        elif isinstance(raw_usage, _ModelDumpable):
+            fields = _json_fields(raw_usage.model_dump())
         else:
+            attributes: dict[str, object]
+            try:
+                attributes = vars(raw_usage)
+            except TypeError:
+                attributes = {}
             fields = {
-                name: value
-                for name in (
-                    "input_tokens", "output_tokens", "total_tokens",
-                    "prompt_tokens", "completion_tokens", "cached_tokens",
-                    "cache_read_input_tokens", "cache_creation_input_tokens",
-                    "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
-                    "reasoning_tokens",
-                )
-                if (value := getattr(raw_usage, name, None)) is not None
+                name: parsed
+                for name in _USAGE_FIELDS
+                if (parsed := _json_value(attributes.get(name))) is not None
             }
         for key, value in fields.items():
             self._fields[key] = value
 
     @property
-    def raw(self) -> dict[str, Any] | None:
+    def raw(self) -> dict[str, JsonValue] | None:
         """Return the merged raw usage mapping, or ``None`` when absent."""
         return dict(self._fields) if self._fields else None
 
@@ -421,7 +468,10 @@ class LLMFetcher:
         system_prompt: Optional[str] = None,
         temperature: float = 0.4,
         max_tokens: int = 4096,
+        thinking_mode: str = "auto",
+        reasoning_effort: str = "auto",
         context_handler: Optional[ContextHandler] = None,
+        context_composer: Optional[ContextComposer] = None,
         backend_name: Optional[str] = None,
         tools: Optional[Sequence[ToolDefinition]] = None,
         stream: bool = False,
@@ -446,12 +496,13 @@ class LLMFetcher:
         Raises:
             LLMBackendError: If no backend can be resolved for the request.
         """
-        messages = self._build_messages(msg, system_prompt, context_handler)
+        messages = self._build_messages(msg, system_prompt, context_handler, context_composer)
         backends = self._resolve_backends(backend_name, self.fallback_order)
         if not backends:
             raise LLMBackendError("No backend is configured")
         _, snapshot = self._prepare_backend_request(
             backends[0], messages, temperature, max_tokens, tools, stream,
+            thinking_mode=thinking_mode, reasoning_effort=reasoning_effort,
         )
         return snapshot
 
@@ -461,7 +512,10 @@ class LLMFetcher:
         system_prompt: Optional[str] = None,
         temperature: float = 0.4,
         max_tokens: int = 4096,
+        thinking_mode: str = "auto",
+        reasoning_effort: str = "auto",
         context_handler: Optional[ContextHandler] = None,
+        context_composer: Optional[ContextComposer] = None,
         backend_name: Optional[str] = None,
         tools: Optional[Sequence[ToolDefinition]] = None,
         on_request: Optional[Callable[[RemoteRequestSnapshot], None]] = None,
@@ -475,9 +529,10 @@ class LLMFetcher:
         errors skip to the next backend immediately.
 
         When a *context* handler is provided, the message list is built
-        by ``context.build_messages(msg, system_prompt)``.  Otherwise a
-        minimal one-shot message list is constructed from *msg* and
-        *system_prompt* alone.
+        by ``context.build_messages(system_prompt=system_prompt)``. The
+        current Agent lifecycle commits the user turn through the context
+        handler before dispatch. Otherwise a minimal one-shot message list
+        is constructed from *msg* and *system_prompt* alone.
 
         Args:
             msg:
@@ -535,7 +590,7 @@ class LLMFetcher:
             else None
         )
         try:
-            messages = self._build_messages(msg, system_prompt, context_handler)
+            messages = self._build_messages(msg, system_prompt, context_handler, context_composer)
             backend_errors: List[str] = []
 
             for backend in self._resolve_backends(backend_name, self.fallback_order):
@@ -549,6 +604,7 @@ class LLMFetcher:
                         self._raise_if_force_stopped(controller)
                         handler, snapshot, tool_name_map = self._prepare_backend_request(
                             backend, messages, temperature, max_tokens, tools, False,
+                            thinking_mode=thinking_mode, reasoning_effort=reasoning_effort,
                             include_tool_name_map=True,
                         )
                         active_handler = handler
@@ -562,6 +618,8 @@ class LLMFetcher:
                             max_tokens=max_tokens,
                             stream=False,
                             tools=snapshot.tools,
+                            thinking_mode=thinking_mode,
+                            reasoning_effort=reasoning_effort,
                         )
                         self._raise_if_force_stopped(controller)
                         result = handler.normalize_completion_response(raw)
@@ -592,8 +650,11 @@ class LLMFetcher:
         system_prompt: Optional[str] = None,
         temperature: float = 0.4,
         max_tokens: int = 4096,
+        thinking_mode: str = "auto",
+        reasoning_effort: str = "auto",
         output_reasoning: bool = False,
         context_handler: Optional[ContextHandler] = None,
+        context_composer: Optional[ContextComposer] = None,
         backend_name: Optional[str] = None,
         tools: Optional[Sequence[ToolDefinition]] = None,
         on_request: Optional[Callable[[RemoteRequestSnapshot], None]] = None,
@@ -670,7 +731,7 @@ class LLMFetcher:
             else None
         )
         try:
-            messages = self._build_messages(msg, system_prompt, context_handler)
+            messages = self._build_messages(msg, system_prompt, context_handler, context_composer)
             backend_errors: List[str] = []
 
             for backend in self._resolve_backends(backend_name, self.fallback_order):
@@ -685,6 +746,7 @@ class LLMFetcher:
                         self._raise_if_force_stopped(controller)
                         handler, snapshot, tool_name_map = self._prepare_backend_request(
                             backend, messages, temperature, max_tokens, tools, True,
+                            thinking_mode=thinking_mode, reasoning_effort=reasoning_effort,
                             include_tool_name_map=True,
                         )
                         active_handler = handler
@@ -696,6 +758,8 @@ class LLMFetcher:
                             max_tokens=max_tokens,
                             stream=True,
                             tools=snapshot.tools,
+                            thinking_mode=thinking_mode,
+                            reasoning_effort=reasoning_effort,
                         )
                         capture = StreamUsageCapture()
                         for text in handler.iter_stream_text(
@@ -745,6 +809,8 @@ class LLMFetcher:
         tools: Optional[Sequence[ToolDefinition]],
         stream: bool,
         *,
+        thinking_mode: str = "auto",
+        reasoning_effort: str = "auto",
         include_tool_name_map: bool = False,
     ) -> tuple[LLMBackendHandler, RemoteRequestSnapshot] | tuple[LLMBackendHandler, RemoteRequestSnapshot, tuple[dict[str, str], dict[str, str]]]:
         """Prepare one backend's tool schemas and safe request snapshot.
@@ -756,9 +822,12 @@ class LLMFetcher:
             max_tokens: Completion-token cap selected for the request.
             tools: Optional model-visible tools requiring provider preparation.
             stream: Whether this request would use provider streaming.
+            include_tool_name_map: When true, also return the request-local
+                internal-to-wire and wire-to-internal Tool-name maps.
 
         Returns:
-            Prepared backend handler and its credential-free request snapshot.
+            Prepared backend handler and its credential-free request snapshot,
+            plus the Tool-name maps when ``include_tool_name_map`` is set.
         """
         handler = self._handler_for_backend(backend)
         prepare_with_mapping = getattr(handler, "prepare_tools_with_mapping", None)
@@ -775,7 +844,8 @@ class LLMFetcher:
         # owns native wire conversion.
         if images and backend.provider not in {'openai', 'anthropic'}:
             raise ValueError(f'Provider {backend.provider} does not support native image inputs')
-        if len(images) > 20:
+        from .multimodal import MAX_REQUEST_IMAGES
+        if len(images) > MAX_REQUEST_IMAGES:
             raise ValueError('Image request exceeds 20 images; compact or start a new conversation')
         snapshot = RemoteRequestSnapshot(
             model=backend.model,
@@ -784,6 +854,8 @@ class LLMFetcher:
             max_tokens=max_tokens,
             stream=stream,
             tools=list(provider_tools or []),
+            thinking_mode=thinking_mode,
+            reasoning_effort=reasoning_effort,
         )
         if include_tool_name_map:
             return handler, snapshot, (internal_to_wire, wire_name_to_internal_name)
@@ -809,13 +881,17 @@ class LLMFetcher:
         msg: str,
         system_prompt: Optional[str],
         context: Optional[ContextHandler],
-    ) -> List[Dict[str, Any]]:
-        """Build the message list, delegating to a context handler when available.
+        composer: Optional[ContextComposer] = None,
+    ) -> List[JsonObject]:
+        """Build the request messages, delegating history to a context handler.
 
-        When *context* is provided, its ``build_messages()`` is called
-        to retrieve the stored conversation history.  The system prompt
-        and current user message are always appended by this method so
-        that the context handler stays focused purely on history.
+        When *context* is provided, its ``build_messages()`` supplies the
+        complete semantic request context, including the system prompt when
+        one is provided. Without a context handler this method builds a
+        stateless system-plus-user request. Messages travel as
+        :class:`~llmfetcher.llm_types.RequestMessage` until the final line
+        converts them to the provider-neutral mapping that the dispatch layer,
+        its snapshot and the provider adapters already consume.
 
         Args:
             msg: The current user message text.
@@ -823,16 +899,31 @@ class LLMFetcher:
             context: An optional ``ContextHandler`` with conversation history.
 
         Returns:
-            A list of message dicts ready for the backend handler.
+            A list of wire-ready message mappings for the backend handler.
         """
-        messages: List[Dict[str, Any]] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
         if context is not None:
-            messages.extend(context.build_messages())
+            # Agent.run commits the user turn through add_user_message before
+            # dispatch. The context handler owns the complete semantic
+            # sequence, so msg is intentionally not appended a second time.
+            if composer is not None:
+                messages = composer.compose(
+                    snapshot=ContextSnapshot(
+                        handler=context,
+                        system_prompt=system_prompt,
+                        current_message=str(msg),
+                    ),
+                    system_prompt=system_prompt,
+                )
+            else:
+                messages = context.build_messages(system_prompt=system_prompt)
+            return [message.to_dict() for message in messages]
+
+        messages: List[RequestMessage] = []
+        if system_prompt:
+            messages.append(RequestMessage(role="system", content=system_prompt))
         if msg:
             from .multimodal import UserMessage, validate_images
-            messages.append({"role": "user", "content": str(msg),
-                             **({'images': validate_images(msg.images)} if isinstance(msg, UserMessage) and msg.images else {})})
-        
-        return messages
+            images = validate_images(msg.images) if isinstance(msg, UserMessage) else []
+            messages.append(RequestMessage(role="user", content=str(msg), images=images))
+
+        return [message.to_dict() for message in messages]

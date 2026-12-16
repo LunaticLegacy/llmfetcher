@@ -53,6 +53,9 @@ class DeepSeekHandler(OpenAIHandler):
 
     provider_names = frozenset({"deepseek"})
     selection_priority = 100
+    default_base_url = "https://api.deepseek.com"
+    # LLMFetcher owns the visible, cancellation-aware timeout retry loop.
+    sdk_max_retries = 0
 
     @classmethod
     def supports_backend(cls, backend: LLMBackendConfig) -> bool:
@@ -142,17 +145,35 @@ class DeepSeekHandler(OpenAIHandler):
         self,
         messages: Sequence[Mapping[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Strip context-handler ``<think>`` wrappers from assistant turns."""
+        """Restore native reasoning fields on assistant history turns.
+
+        The provider-neutral renderer stores reasoning in a ``<think>``
+        wrapper because generic chat APIs expose only ``content``. DeepSeek
+        reasoner endpoints require that same reasoning to be sent back as
+        ``reasoning_content`` on the assistant message. Removing the wrapper
+        without restoring the field makes the next tool/model round fail with
+        ``reasoning_content ... must be passed back``.
+        """
         out: list[dict[str, Any]] = []
         for msg in messages:
-            if (
-                isinstance(msg, dict)
-                and msg.get("role") == "assistant"
-                and isinstance(msg.get("content"), str)
-                and "<think>" in msg["content"]
-            ):
-                msg = {**msg, "content": self._strip_think_blocks(msg["content"])}
-            out.append(dict(msg) if isinstance(msg, dict) else msg)
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                # DeepSeek validates this field on every historical assistant
+                # turn while thinking mode is enabled, including tool-only
+                # turns whose content is None and final turns without a
+                # visible <think> wrapper.
+                restored = dict(msg)
+                content = restored.get("content")
+                reasoning = ""
+                if isinstance(content, str) and "<think>" in content:
+                    clean_content, reasoning = self._split_think_blocks(content)
+                    restored["content"] = clean_content
+                if "reasoning_content" not in restored:
+                    restored["reasoning_content"] = reasoning
+                elif reasoning and not restored.get("reasoning_content"):
+                    restored["reasoning_content"] = reasoning
+                out.append(restored)
+            else:
+                out.append(dict(msg) if isinstance(msg, dict) else msg)
         return out
 
     def create_completion(
@@ -163,6 +184,8 @@ class DeepSeekHandler(OpenAIHandler):
         max_tokens: int,
         stream: bool,
         tools: List["Any"] = None,
+        thinking_mode: str = "auto",
+        reasoning_effort: str = "auto",
     ):
         """Send a request with assistant ``<think>`` wrappers removed."""
         return super().create_completion(
@@ -171,6 +194,8 @@ class DeepSeekHandler(OpenAIHandler):
             max_tokens=max_tokens,
             stream=stream,
             tools=tools,
+            thinking_mode=thinking_mode,
+            reasoning_effort=reasoning_effort,
         )
 
     def normalize_completion_response(self, response) -> LLMOutput:

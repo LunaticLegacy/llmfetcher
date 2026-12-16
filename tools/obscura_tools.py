@@ -5,17 +5,18 @@ from __future__ import annotations
 import json
 import os
 import platform
-import signal
 import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, quote_plus, urlparse
 
 from ..llm_types import Tool, ToolSchema, ToolParameter
 from ..execution import current_execution_controller
+from .process_runtime import attach_process_tree, close_process_tree, popen_platform_kwargs, terminate_process_tree
 
 
 # ---------------------------------------------------------------------------
@@ -49,13 +50,7 @@ def _get_obscura_bin() -> str:
 
 def _kill_process_group(process: subprocess.Popen[str]) -> None:
     """Terminate one CLI tool process and all children it started."""
-    try:
-        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except (OSError, ProcessLookupError):
-        try:
-            process.kill()
-        except (OSError, ProcessLookupError):
-            pass
+    terminate_process_tree(process)
 
 
 def _run_cli(command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
@@ -69,8 +64,9 @@ def _run_cli(command: list[str], timeout: int) -> subprocess.CompletedProcess[st
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
+        **popen_platform_kwargs(),
     )
+    attach_process_tree(process)
     unregister = (
         controller.register_force_canceller(lambda _request: _kill_process_group(process))
         if controller is not None
@@ -85,6 +81,7 @@ def _run_cli(command: list[str], timeout: int) -> subprocess.CompletedProcess[st
     finally:
         if unregister is not None:
             unregister()
+        close_process_tree(process)
 
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
@@ -146,9 +143,18 @@ class WebSearchStore:
         connection.execute("PRAGMA busy_timeout = 10000")
         return connection
 
+    @contextmanager
+    def _connection(self):
+        """Yield one connection and always close it on Windows and POSIX."""
+        connection = self._connect()
+        try:
+            yield connection
+        finally:
+            connection.close()
+
     def _migrate(self) -> None:
         """Create settings and usage tables without disturbing Agent data."""
-        with self._connect() as connection:
+        with self._connection() as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS web_search_settings "
                 "(id INTEGER PRIMARY KEY CHECK (id = 1), settings_json TEXT NOT NULL, updated_at REAL NOT NULL)"
@@ -163,7 +169,7 @@ class WebSearchStore:
 
     def get_settings(self) -> dict[str, Any]:
         """Return saved search settings merged with safe defaults."""
-        with self._connect() as connection:
+        with self._connection() as connection:
             row = connection.execute("SELECT settings_json FROM web_search_settings WHERE id = 1").fetchone()
         saved = json.loads(row["settings_json"]) if row else {}
         return {**self.defaults, **saved}
@@ -184,34 +190,45 @@ class WebSearchStore:
             "max_results": max(1, min(int(values.get("max_results", current["max_results"])), 10)),
             "timeout": max(3, min(int(values.get("timeout", current["timeout"])), 60)),
         }
-        with self._connect() as connection:
+        with self._connection() as connection:
             connection.execute(
-                "INSERT INTO web_search_settings(id, settings_json, updated_at) VALUES(1, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET settings_json=excluded.settings_json, updated_at=excluded.updated_at",
-                (json.dumps(merged, ensure_ascii=False), time.time()),
+                "INSERT INTO web_search_settings(id, settings_json, updated_at) "
+                "VALUES(1, :settings_json, :updated_at) "
+                "ON CONFLICT(id) DO UPDATE SET settings_json=excluded.settings_json, "
+                "updated_at=excluded.updated_at",
+                {"settings_json": json.dumps(merged, ensure_ascii=False), "updated_at": time.time()},
             )
         return merged
 
     def record(self, provider: str, ok: bool, result_count: int, duration_ms: int) -> None:
         """Add one provider attempt to today's durable usage aggregate."""
         day = time.strftime("%Y-%m-%d", time.localtime())
-        with self._connect() as connection:
+        with self._connection() as connection:
             connection.execute(
                 "INSERT INTO web_search_usage(provider, day, calls, successes, failures, results, duration_ms) "
-                "VALUES (?, ?, 1, ?, ?, ?, ?) ON CONFLICT(provider, day) DO UPDATE SET "
+                "VALUES (:provider, :day, 1, :successes, :failures, :results, :duration_ms) "
+                "ON CONFLICT(provider, day) DO UPDATE SET "
                 "calls=calls+1, successes=successes+excluded.successes, failures=failures+excluded.failures, "
                 "results=results+excluded.results, duration_ms=duration_ms+excluded.duration_ms",
-                (provider, day, int(ok), int(not ok), result_count, duration_ms),
+                {
+                    "provider": provider,
+                    "day": day,
+                    "successes": int(ok),
+                    "failures": int(not ok),
+                    "results": result_count,
+                    "duration_ms": duration_ms,
+                },
             )
 
     def usage(self, days: int = 30) -> list[dict[str, Any]]:
         """Return provider usage totals for the requested recent day window."""
         cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - max(1, days) * 86400))
-        with self._connect() as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 "SELECT provider, SUM(calls) calls, SUM(successes) successes, SUM(failures) failures, "
-                "SUM(results) results, SUM(duration_ms) duration_ms FROM web_search_usage WHERE day >= ? "
-                "GROUP BY provider ORDER BY calls DESC, provider", (cutoff,)
+                "SUM(results) results, SUM(duration_ms) duration_ms FROM web_search_usage "
+                "WHERE day >= :cutoff GROUP BY provider ORDER BY calls DESC, provider",
+                {"cutoff": cutoff},
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -441,7 +458,11 @@ def _relevant_search_results(query: str, results: list[dict[str, Any]]) -> list[
     return relevant
 
 
-def _web_search(**kwargs: Any) -> dict[str, Any]:
+def _web_search(
+    query: str = "",
+    max_results: int = 5,
+    timeout: int = 20,
+) -> dict[str, Any]:
     """Search domestic-first providers through curl with bounded fallback.
 
     Args:
@@ -450,9 +471,9 @@ def _web_search(**kwargs: Any) -> dict[str, Any]:
     Returns:
         Normalized result payload with provider attempt metadata.
     """
-    query = str(kwargs.get("query", "")).strip()
-    max_results = max(1, min(int(kwargs.get("max_results", 5)), 10))
-    timeout = max(3, min(int(kwargs.get("timeout", 20)), 60))
+    query = str(query).strip()
+    max_results = max(1, min(int(max_results), 10))
+    timeout = max(3, min(int(timeout), 60))
     if not query:
         return {"ok": False, "error": "query is required", "results": []}
     settings = get_web_search_store().get_settings()
@@ -482,7 +503,16 @@ def _web_search(**kwargs: Any) -> dict[str, Any]:
     return {"ok": False, "query": query, "transport": "curl", "duration_ms": sum(item["duration_ms"] for item in attempts), "results": [], "attempts": attempts, "error": "all search providers failed"}
 
 
-def _obscura_fetch_cli(**kwargs: Any) -> dict[str, Any]:
+def _obscura_fetch_cli(
+    url: str,
+    mode: str = "text",
+    selector: str = "",
+    wait: int = 3,
+    wait_until: str = "load",
+    stealth: bool = False,
+    eval_js: str = "",
+    include_images: bool = True,
+) -> dict[str, Any]:
     """Execute obscura fetch via CLI.
 
     Args:
@@ -492,14 +522,14 @@ def _obscura_fetch_cli(**kwargs: Any) -> dict[str, Any]:
     Returns:
         Obscura exit status and captured page output.
     """
-    url = str(kwargs["url"])
-    mode = str(kwargs.get("mode", "text"))
-    selector = str(kwargs.get("selector", ""))
-    wait = max(0, min(int(kwargs.get("wait", 3)), 30))
-    wait_until = str(kwargs.get("wait_until", "load"))
-    stealth = bool(kwargs.get("stealth", False))
-    eval_js = str(kwargs.get("eval_js", ""))
-    include_images = bool(kwargs.get("include_images", True))
+    url = str(url)
+    mode = str(mode)
+    selector = str(selector)
+    wait = max(0, min(int(wait), 30))
+    wait_until = str(wait_until)
+    stealth = bool(stealth)
+    eval_js = str(eval_js)
+    include_images = bool(include_images)
     requested_mode = mode
     if include_images and mode == "text":
         mode = "html"
@@ -551,7 +581,12 @@ def _obscura_fetch_cli(**kwargs: Any) -> dict[str, Any]:
     return payload
 
 
-def _obscura_scrape_cli(**kwargs: Any) -> dict[str, Any]:
+def _obscura_scrape_cli(
+    urls: list[str] | str,
+    concurrency: int = 5,
+    timeout: int = 30,
+    eval_js: str = "",
+) -> dict[str, Any]:
     """Batch-scrape URLs with Obscura workers.
 
     Args:
@@ -561,13 +596,13 @@ def _obscura_scrape_cli(**kwargs: Any) -> dict[str, Any]:
     Returns:
         Obscura exit status plus parsed and raw JSON output.
     """
-    urls = kwargs.get("urls", [])
+    urls = urls
     if isinstance(urls, str):
         urls = [urls]
     urls = [str(url) for url in urls]
-    concurrency = max(1, min(int(kwargs.get("concurrency", 5)), 12))
-    timeout = max(1, min(int(kwargs.get("timeout", 30)), 120))
-    eval_js = str(kwargs.get("eval_js", ""))
+    concurrency = max(1, min(int(concurrency), 12))
+    timeout = max(1, min(int(timeout), 120))
+    eval_js = str(eval_js)
 
     cmd_parts = [
         _get_obscura_bin(),

@@ -1,6 +1,7 @@
+# Agent core: the Agent class and its private helpers.
 from __future__ import annotations
 
-from .multimodal import UserMessage, ImageToolResult
+from ..multimodal import UserMessage, ImageToolResult, MAX_REQUEST_IMAGES
 
 import threading
 import time
@@ -9,224 +10,37 @@ import hashlib
 import uuid
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import List, Any, Optional, Dict, Protocol, Callable
+from typing import List, Any, Optional, Dict, Mapping, Protocol, Callable
 from pathlib import Path
 
-from .llm_fetcher import LLMBackendConfig, LLMFetcher, LLMBackendHandler
-from .llm_types import (
+from ..llm_fetcher import LLMBackendConfig, LLMFetcher, LLMBackendHandler
+from ..llm_types import (
     Tool,
     ToolParameter,
     ToolSchema,
+    AssistantTurnInput,
     LLMOutput,
     LLMRequestCancelled,
     LLMToolCall,
     TokenUsage,
+    ToolCallInput,
+    ToolResultInput,
+    RemoteRequestSnapshot,
 )
-from .tool_handler import ToolHandler
-from .tool_executor import ToolBatchCancelled, ToolExecutor
-from .context_handlers import ContextHandlerLinear, ContextHandler
-from .events import ExecutionEvent, ExecutionHook
-from .usage_ledger import UsageRecord, add_usage, copy_usage
-from .execution import ExecutionController
-
-
-def _supports_force_control(control: object) -> bool:
-    """Return whether one cooperative control can cancel provider resources.
-
-    Args:
-        control: Candidate global or Agent-scoped execution control.
-
-    Returns:
-        ``True`` when the object exposes the force-cancellation contract used
-        by ``LLMFetcher`` and tool execution.
-    """
-    return (
-        isinstance(control, ExecutionController)
-        or (
-            control is not None
-            and callable(getattr(control, "register_force_canceller", None))
-            and hasattr(control, "force_stopped")
-        )
-    )
-
-
-class AgentRunControl(Protocol):
-    """Describe cooperative controls read between completed Agent steps.
-
-    Implementations may persist requests in a database or keep them in an
-    application-specific queue. Methods are deliberately only called after a
-    model response and its tool batch have completed.
-    """
-
-    def should_stop(self) -> bool:
-        """Return whether the Agent should stop at the current safe boundary."""
-        ...
-
-    def drain_steers(self) -> list[str]:
-        """Return and consume queued user steering messages in FIFO order."""
-        ...
-
-
-class AgentRunStopped(RuntimeError):
-    """Signal a cooperative stop after durable completion of one Agent step.
-
-    Args:
-        message: Human-readable reason for ending the current run.
-        last_output: Model result from the completed boundary. It is ``None``
-            only when no model round completed before the stop was observed.
-
-    The exception is raised only after the latest assistant message has been
-    added to the context and that context has been saved. Browser callers use
-    ``last_output`` to persist the matching display transcript.
-    """
-
-    def __init__(self, message: str, *, last_output: LLMOutput | None = None) -> None:
-        super().__init__(message)
-        self.last_output = last_output
-
-
-class AgentRunLimitReached(RuntimeError):
-    """Signal that an Agent exhausted its round budget before a terminal result.
-
-    The last response requested tools, so returning it as a user-facing answer
-    would silently discard the required next model step.
-    """
-
-
-class ContextLoadError(RuntimeError):
-    """Signal that an existing Agent checkpoint could not be restored."""
-
-
-class ContextSaveError(RuntimeError):
-    """Signal that a configured Agent checkpoint could not be committed."""
-
-
-class AgentRunTermination(str, Enum):
-    """Explicit terminal classifications for one completed Agent invocation."""
-
-    FINAL_RESPONSE = "final_response"
-    STOP_TURN = "stop_turn"
-    WORKFLOW_COMPLETION = "workflow_completion"
-    USER_STOPPED = "user_stopped"
-    EMPTY_RESPONSE = "empty_response"
-    ROUND_LIMIT = "round_limit"
-
-
-@dataclass(frozen=True)
-class AgentRunOutcome:
-    """Inspectable terminal state for an Agent run.
-
-    Args:
-        termination: Explicit reason the run stopped progressing.
-        rounds: Number of completed model rounds.
-        detail: Optional model- or control-provided terminal explanation.
-        output: Last completed model response, if one exists.
-
-    ``output`` is retained in-process for hosts that need the exact response;
-    lifecycle events use :meth:`to_dict` and therefore never serialize it.
-    """
-
-    termination: AgentRunTermination
-    rounds: int
-    detail: str = ""
-    output: LLMOutput | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return the credential-free terminal fields for lifecycle events."""
-        return {
-            "termination": self.termination.value,
-            "rounds": self.rounds,
-            "detail": self.detail,
-            "has_output": self.output is not None,
-        }
-
-
-@dataclass(frozen=True)
-class RequestIndex:
-    """Content-free index for one remote LLM request.
-
-    Args:
-        request_id: Opaque identifier distinct from any provider response id.
-        round: One-based Agent round the request belongs to.
-        model: Provider model identifier the request targeted.
-        stream: Whether the request asked for a streaming response.
-        message_count: Number of context messages sent.
-        message_roles: Count of messages per role.
-        source_ids: Durable provenance identifiers copied from messages.
-        input_characters: Total characters across message content.
-        estimated_input_tokens: Rough token estimate used for sizing only.
-        input_sha256: Hash of the canonical serialized message body.
-        tool_count: Number of registered tools sent.
-        tool_schema_hashes: Truncated hash per serialized tool schema.
-        temperature: Sampling temperature supplied to the provider.
-        max_tokens: Completion budget supplied to the provider.
-    """
-
-    request_id: str
-    round: int
-    model: str
-    stream: bool
-    message_count: int
-    message_roles: dict[str, int]
-    source_ids: list[str]
-    input_characters: int
-    estimated_input_tokens: int
-    input_sha256: str
-    tool_count: int
-    tool_schema_hashes: list[str]
-    temperature: Any
-    max_tokens: Any
-
-
-@dataclass(frozen=True)
-class RequestContentMessage:
-    """One capped context message retained only for the console ledger.
-
-    Args:
-        role: Message role supplied to the model.
-        content: Capped textual rendering of the message content.
-        characters: Full character count before capping.
-        truncated: Whether ``content`` was shortened for the ledger.
-    """
-
-    role: str
-    content: str
-    characters: int
-    truncated: bool
-
-
-@dataclass(frozen=True)
-class RequestContent:
-    """Capped, readable preview of one dispatch-ready request.
-
-    Args:
-        round: One-based Agent round the request belongs to.
-        model: Provider model identifier the request targeted.
-        messages: Capped tail of context messages sent to the provider.
-        omitted_messages: Count of earlier messages dropped from that tail.
-    """
-
-    round: int
-    model: str
-    messages: list[RequestContentMessage]
-    omitted_messages: int
-
-
-def _tool_result_text(value: Any) -> str:
-    """Return the complete tool-result string supplied back to the model.
-
-    Args:
-        value: Raw value returned by a tool handler.
-    Returns:
-        Complete string form of ``value`` without a display or persistence limit.
-
-    Notes:
-        This model-facing conversion is intentionally separate from lifecycle
-        events, which retain their raw value so JSON results reach the UI as
-        structured data rather than Python's escaped representation.
-    """
-    return str(value)
-
+from ..tool_handler import ToolHandler
+from ..tool_executor import ToolBatchCancelled, ToolExecution, ToolExecutor
+from ..context_handlers import (
+    ContextHandlerLinear,
+    ContextHandler,
+    ContextComposer,
+    ContextProvider,
+)
+from ..events import ExecutionEvent, ExecutionHook
+from ..usage_ledger import UsageRecord, add_usage, copy_usage
+from ..execution import ExecutionController
+from .control import AgentRunControl, _supports_force_control
+from .errors import AgentRunLimitReached, AgentRunStopped, ContextLoadError, ContextSaveError
+from .models import AgentRunOutcome, AgentRunTermination, RequestContent, RequestContentMessage, RequestIndex
 
 class Agent:
     def __init__(
@@ -240,10 +54,16 @@ class Agent:
         context_handler: Optional[ContextHandler] = None,
         default_max_rounds: int = 30,
         default_max_tokens: int = 32768,
+        default_temperature: float = 0.4,
         enable_stop_turn: bool = False,
         default_stream: bool = False,
         output_reasoning: bool = True,
+        thinking_mode: str = "auto",
+        reasoning_effort: str = "auto",
+        tool_result_context_limit: int = 0,
         tool_result_transformer: Callable[[str, str, str], str] | None = None,
+        context_providers: tuple[ContextProvider, ...],
+        context_block_order: Mapping[str, int] | None = None,
     ):
         """Initialize one tool-using Agent.
 
@@ -259,11 +79,19 @@ class Agent:
                 ``run`` call that omits ``max_rounds``. ``0`` means unlimited.
             default_max_tokens: Default maximum generated tokens per model
                 step for a ``run`` call that omits ``max_tokens``.
+            default_temperature: Default sampling temperature for a ``run``
+                call that omits ``temperature``.
             enable_stop_turn: Whether to register the reserved native
                 ``stop_turn`` control tool. Hosts enable it when their user
                 workflow needs a model-visible non-text terminal boundary.
             default_stream: Whether calls omitting ``stream`` should emit
                 incremental lifecycle events while preserving final results.
+            context_providers: Complete externally supplied context sources
+                registered beside the Agent's context handler. The Agent owns
+                the only Composer; no sources are inherited from the handler.
+            context_block_order: Optional ``ContextBlock.source`` to priority
+                overrides. Unmatched sources are ignored, so a saved order
+                survives a provider that is no longer present.
             tool_result_transformer: Optional host-owned transformation applied
                 to a completed tool result before it enters model context. It
                 receives the tool name, call ID, and complete string result.
@@ -279,6 +107,14 @@ class Agent:
             raise ValueError("default_max_rounds must be zero or greater")
         if default_max_tokens <= 0:
             raise ValueError("default_max_tokens must be greater than zero")
+        if isinstance(default_temperature, bool) or not isinstance(default_temperature, (int, float)) or not 0 <= default_temperature <= 2:
+            raise ValueError("default_temperature must be between 0 and 2")
+        if thinking_mode not in {"auto", "on", "off"}:
+            raise ValueError("thinking_mode must be auto, on, or off")
+        if reasoning_effort not in {"auto", "low", "medium", "high"}:
+            raise ValueError("reasoning_effort must be auto, low, medium, or high")
+        if not isinstance(tool_result_context_limit, int) or isinstance(tool_result_context_limit, bool) or tool_result_context_limit < 0:
+            raise ValueError("tool_result_context_limit must be a non-negative integer")
 
         # Initiate the variable.
         self.llm_fetcher = llm_fetcher
@@ -288,8 +124,12 @@ class Agent:
         self.context_path = Path(context_path) if context_path else None
         self.default_max_rounds = default_max_rounds
         self.default_max_tokens = default_max_tokens
+        self.default_temperature = float(default_temperature)
         self.default_stream = default_stream
         self.output_reasoning = output_reasoning
+        self.thinking_mode = thinking_mode
+        self.reasoning_effort = reasoning_effort
+        self.tool_result_context_limit = tool_result_context_limit
         self.tool_result_transformer = tool_result_transformer
 
         # Handle the tool, and make the tool executor.
@@ -303,21 +143,29 @@ class Agent:
             compacting_llmfetcher_handler=self.llm_fetcher,
             max_context_threshold=self.max_context_threshold,
         )
+        self.context_handler.tool_result_context_limit = tool_result_context_limit
+        configured_linear = self.context_handler.linear
+        configured_linear.tool_result_context_limit = tool_result_context_limit
+        # The Agent is the sole Composer owner. Every source other than the
+        # handler is supplied explicitly by the host; no source is inherited
+        # from a ContextHandler-owned registry.
+        self.context_composer = ContextComposer(
+            (self.context_handler,),
+            priority_overrides=context_block_order,
+        )
+        for provider in context_providers:
+            self.context_composer.register(provider)
 
-        # Meaningless code.
         if context_handler is not None:
-            configured_linear = getattr(context_handler, "linear", context_handler)
-            if hasattr(configured_linear, "compress_threshold"):
-                self.max_context_threshold = configured_linear.compress_threshold
+            configured_linear = context_handler.linear
+            self.max_context_threshold = configured_linear.compress_threshold
 
         # Route compaction lifecycle events from the inner linear handler into
         # this Agent's event stream (source="context"), so they persist into
         # events.ndjson and reach the SSE stream. Custom handlers (e.g. the
         # retrieval wrapper) expose the linear handler through ``.linear``.
-        linear = getattr(self.context_handler, "linear", self.context_handler)
-        set_hook = getattr(linear, "set_compaction_event_hook", None)
-        if set_hook is not None:
-            set_hook(self._compaction_event_hook)
+        linear = self.context_handler.linear
+        linear.set_compaction_event_hook(self._compaction_event_hook)
 
         # This attribute will be assigned by ExecutionGraph so Agent-level events retain their node.
         self._agent_name_in_graph: str = ""
@@ -499,9 +347,7 @@ class Agent:
             raise ValueError("max_context_threshold must be at least 1024")
         self.max_context_threshold = max_context_threshold
         handler = self.context_handler
-        linear = getattr(handler, "linear", handler)
-        if not hasattr(linear, "compress_threshold"):
-            return False
+        linear = handler.linear
         linear.compress_threshold = max_context_threshold
         if persist and self.context_path is not None:
             return bool(handler.save(self.context_path))
@@ -576,14 +422,14 @@ class Agent:
         }
 
     @staticmethod
-    def _request_index(request: Any, round_idx: int) -> RequestIndex:
+    def _request_index(request: RemoteRequestSnapshot, round_idx: int) -> RequestIndex:
         """Build a durable, content-free index for one remote LLM request.
 
         The request body is intentionally never copied into the lifecycle
         event.  Operators can inspect composition, provenance identifiers,
         schema hashes, and sizing without persisting prompts or tool payloads.
         """
-        messages = request.messages if isinstance(getattr(request, "messages", None), list) else []
+        messages = request.messages
         encoded = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
         roles: dict[str, int] = {}
         source_ids: list[str] = []
@@ -600,14 +446,14 @@ class Agent:
             content = message.get("content", "")
             characters += len(content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str))
         tool_hashes = []
-        for tool in getattr(request, "tools", []) or []:
+        for tool in request.tools:
             serialized = json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str)
             tool_hashes.append(hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16])
         return RequestIndex(
             request_id=uuid.uuid4().hex,
             round=round_idx,
-            model=str(getattr(request, "model", "")),
-            stream=bool(getattr(request, "stream", False)),
+            model=request.model,
+            stream=request.stream,
             message_count=len(messages),
             message_roles=roles,
             source_ids=list(dict.fromkeys(source_ids)),
@@ -616,19 +462,21 @@ class Agent:
             input_sha256=hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
             tool_count=len(tool_hashes),
             tool_schema_hashes=tool_hashes,
-            temperature=getattr(request, "temperature", None),
-            max_tokens=getattr(request, "max_tokens", None),
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+            thinking_mode=request.thinking_mode,
+            reasoning_effort=request.reasoning_effort,
         )
 
     # The calls ledger renders a readable per-round request preview.  A later
     # round resends the whole running context, so persisting every message
     # verbatim would grow the journal quadratically; each message is capped and
     # only the newest tail window is retained.
-    _REQUEST_CONTENT_MESSAGE_LIMIT = 32
-    _REQUEST_CONTENT_CHARACTER_LIMIT = 2000
+    _REQUEST_CONTENT_MESSAGE_LIMIT = 2000
+    _REQUEST_CONTENT_CHARACTER_LIMIT = 200000
 
     @classmethod
-    def _request_content(cls, request: Any, round_idx: int) -> RequestContent:
+    def _request_content(cls, request: RemoteRequestSnapshot, round_idx: int) -> RequestContent:
         """Build a capped, readable preview of one dispatch-ready request.
 
         The companion index from ``_request_index`` never carries content; this
@@ -644,9 +492,7 @@ class Agent:
             ``model`` plus a capped tail of ``messages`` and the count of
             earlier messages dropped from that tail.
         """
-        raw_messages = getattr(request, "messages", None)
-        messages = [message for message in raw_messages
-                    if isinstance(message, dict)] if isinstance(raw_messages, list) else []
+        messages = [message for message in request.messages if isinstance(message, dict)]
         kept = messages[-cls._REQUEST_CONTENT_MESSAGE_LIMIT:]
         rendered: list[dict[str, Any]] = []
         for message in kept:
@@ -661,17 +507,14 @@ class Agent:
             ))
         return RequestContent(
             round=round_idx,
-            model=str(getattr(request, "model", "")),
+            model=request.model,
             messages=rendered,
             omitted_messages=max(0, len(messages) - len(kept)),
         )
 
     def _drain_internal_usage(self, name: str) -> None:
         """Publish and aggregate each hidden LLM call once, if supported."""
-        drain = getattr(self.context_handler, "drain_usage_records", None)
-        if drain is None:
-            return
-        for record in drain():
+        for record in self.context_handler.drain_usage_records():
             if not isinstance(record, UsageRecord):
                 continue
             add_usage(self.usage, record.usage)
@@ -746,7 +589,7 @@ class Agent:
         if self.context_path is None:
             return True
         if not self.context_handler.save(self.context_path):
-            cause = getattr(self.context_handler, "last_save_error", None)
+            cause = self.context_handler.last_save_error
             detail = (
                 f" ({type(cause).__name__}: {str(cause)[:500]})"
                 if isinstance(cause, Exception)
@@ -758,6 +601,45 @@ class Agent:
             if isinstance(cause, Exception):
                 raise error from cause
             raise error
+        return True
+
+    def compact_context(self, *, control: AgentRunControl | None = None) -> bool:
+        """Run the same cancellable compactor used by automatic compaction.
+
+        Hosts use this entry point for an explicit user request. The context
+        handler remains the owner of summary parsing and durable state, so an
+        explicit compaction cannot drift from automatic behavior.
+        """
+        controller = control if _supports_force_control(control) else None
+        compacted = bool(self.context_handler.compact(controller=controller))
+        if compacted:
+            self._save_context()
+        return compacted
+
+    def _compact_for_image_budget(self, *, control: AgentRunControl | None = None) -> bool:
+        """Compact before the next request reaches the image-count guard.
+
+        Keep the newest image-bearing message visible after compaction. This
+        matters for screenshots: the model has not yet seen the latest tool
+        result when the request budget is reached.
+        """
+        messages = self.context_handler.build_messages()
+        count = sum(len(message.images) for message in messages)
+        if count < MAX_REQUEST_IMAGES:
+            return False
+        recent_images = next(
+            (message.images for message in reversed(messages) if message.images),
+            [],
+        )[-8:]
+        if not self.compact_context(control=control):
+            linear = self.context_handler.linear
+            reason = linear.last_compaction_error or "unknown error"
+            raise RuntimeError(f"Image budget compaction failed: {reason}")
+        if recent_images:
+            self.context_handler.add_user_message(UserMessage(
+                "Most recent image retained after context compaction.", recent_images,
+            ))
+            self._save_context()
         return True
 
     def _fetch_model_with_force_stop(
@@ -908,11 +790,13 @@ class Agent:
         self,
         message: str,
         max_rounds: int | None = None,
-        temperature: float = 0.4,
+        temperature: float | None = None,
         max_tokens: int | None = None,
         verbose: bool = False,
         control: AgentRunControl | None = None,
         stream: bool | None = None,
+        thinking_mode: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMOutput:
         """Run the Agent until one explicit terminal outcome is reached.
 
@@ -920,7 +804,8 @@ class Agent:
             message: User request or explicit task package for this run.
             max_rounds: Maximum model-and-tool steps. ``None`` uses the
                 Agent's ``default_max_rounds``; ``0`` means unlimited.
-            temperature: Model sampling temperature.
+            temperature: Model sampling temperature. ``None`` uses the
+                Agent's configured ``default_temperature``.
             max_tokens: Maximum generated tokens per model step. ``None``
                 uses the Agent's ``default_max_tokens``.
             verbose: Whether to print per-round diagnostic output.
@@ -950,11 +835,20 @@ class Agent:
         resolved_max_tokens = (
             self.default_max_tokens if max_tokens is None else max_tokens
         )
+        resolved_temperature = self.default_temperature if temperature is None else temperature
         resolved_stream = self.default_stream if stream is None else stream
+        resolved_thinking_mode = self.thinking_mode if thinking_mode is None else thinking_mode
+        resolved_reasoning_effort = self.reasoning_effort if reasoning_effort is None else reasoning_effort
+        if resolved_thinking_mode not in {"auto", "on", "off"}:
+            raise ValueError("thinking_mode must be auto, on, or off")
+        if resolved_reasoning_effort not in {"auto", "low", "medium", "high"}:
+            raise ValueError("reasoning_effort must be auto, low, medium, or high")
         if resolved_max_rounds < 0:
             raise ValueError("max_rounds must be zero or greater")
         if resolved_max_tokens <= 0:
             raise ValueError("max_tokens must be greater than zero")
+        if isinstance(resolved_temperature, bool) or not isinstance(resolved_temperature, (int, float)) or not 0 <= resolved_temperature <= 2:
+            raise ValueError("temperature must be between 0 and 2")
         self._completion_requested.clear()
         self._stop_turn_requested.clear()
         with self._termination_lock:
@@ -962,7 +856,7 @@ class Agent:
         self.last_outcome = None
         name = self._agent_name_in_graph
 
-        backend = self.llm_fetcher.default_backend_config
+        backend: LLMBackendConfig = self.llm_fetcher.default_backend_config
         self._emit(
             "agent",
             name,
@@ -981,12 +875,11 @@ class Agent:
             },
         )
 
-        prompt: str = self._build_prompt()
-        tool_results: Optional[Dict[str, str]] = None
+        prompt: str = self._build_prompt()  # Build system prompt.
         have_tool_call: bool = False
 
-        desired_context_threshold = self.max_context_threshold
-        context_file = Path(self.context_path) if self.context_path is not None else None
+        desired_context_threshold: int = self.max_context_threshold
+        context_file = Path(self.context_path) if self.context_path is not None else None   # if context file exists.
         load_result = False
         if context_file is not None and context_file.exists():
             load_result = self.context_handler.load(context_file)
@@ -994,9 +887,8 @@ class Agent:
                 raise ContextLoadError(f"Could not load context checkpoint: {context_file}")
         # The run configuration is authoritative for this turn. Apply it
         # after loading so a prior checkpoint cannot overwrite the UI choice.
-        loaded_linear = getattr(self.context_handler, "linear", self.context_handler)
-        if hasattr(loaded_linear, "compress_threshold"):
-            loaded_linear.compress_threshold = desired_context_threshold
+        loaded_linear = self.context_handler.linear
+        loaded_linear.compress_threshold = desired_context_threshold
         if verbose:
             if not load_result:
                 print(
@@ -1010,13 +902,20 @@ class Agent:
         self.usage = TokenUsage()
         self._drain_internal_usage(name)
 
-        result: LLMOutput | None = None
+        result: Optional[LLMOutput] = None
         round_idx = 0
 
+        # AGent loop begins here.
         while resolved_max_rounds == 0 or round_idx < resolved_max_rounds:
             round_idx += 1
             if verbose:
                 print("=" * 10 + "  ROUND " + str(round_idx) + "=" * 10)
+
+            # Screenshots and reopened images accumulate in durable context.
+            # Compact while there is still room for the newest image to be
+            # carried into the next request instead of failing at dispatch.
+            self._compact_for_image_budget(control=control)
+            self._drain_internal_usage(name)
 
             round_started_at = time.perf_counter()
             message_input: str = ""
@@ -1037,8 +936,10 @@ class Agent:
                     **({'images': message.images} if isinstance(message, UserMessage) else {}),
                     "msg": message_input,
                     "system_prompt": prompt,
-                    "temperature": temperature,
+                    "temperature": resolved_temperature,
                     "max_tokens": resolved_max_tokens,
+                    "thinking_mode": resolved_thinking_mode,
+                    "reasoning_effort": resolved_reasoning_effort,
                     "backend": {
                         "name": backend.name,
                         "provider": backend.provider,
@@ -1055,10 +956,13 @@ class Agent:
                 fetch_kwargs = dict(
                     msg=message_input,
                     system_prompt=prompt,
-                    temperature=temperature,
+                    temperature=resolved_temperature,
                     context_handler=self.context_handler,
+                    context_composer=self.context_composer,
                     max_tokens=resolved_max_tokens,
                     output_reasoning=self.output_reasoning,
+                    thinking_mode=resolved_thinking_mode,
+                    reasoning_effort=resolved_reasoning_effort,
                     tools=self.tool_handler.get_all_tools(),
                     on_request=lambda request: self._emit(
                         "agent", name, "agent:remote_request",
@@ -1178,23 +1082,9 @@ class Agent:
                         data=self.last_outcome.to_dict() if self.last_outcome else {},
                     )
                     raise AgentRunStopped(str(exc), last_output=result) from exc
-                results_list: List[Any] = [
-                    execution.result for execution in executions
-                ]
-                tool_results = {}
-                for i, (tool_call, raw_result) in enumerate(
-                    zip(result.tool_calls, results_list),
-                ):
-                    call_id = tool_call.call_id or f"call_{i}"
-                    result_text = str(raw_result)
-                    if self.tool_result_transformer is not None:
-                        result_text = self.tool_result_transformer(
-                            tool_call.name,
-                            call_id,
-                            result_text,
-                        )
-                    tool_results[call_id] = (ImageToolResult(result_text, raw_result.images)
-                                            if isinstance(raw_result, ImageToolResult) else result_text)
+                executed_calls: List[tuple[LLMToolCall, ToolExecution[Any]]] = list(
+                    zip(result.tool_calls, executions)
+                )
                 have_tool_call = True
 
                 # Preserve typed outcomes for event consumers while the model
@@ -1226,7 +1116,7 @@ class Agent:
                     },
                 )
             else:
-                tool_results = None
+                executed_calls = []
                 have_tool_call = False
 
             if not have_tool_call and not result.content.strip():
@@ -1247,6 +1137,40 @@ class Agent:
 
             round_duration_ms = round((time.perf_counter() - round_started_at) * 1000)
             response_completed_at = time.time()
+            tool_results: List[ToolResultInput] = []
+            for tool_call, execution in executed_calls:
+                if not tool_call.call_id:
+                    raise ValueError(
+                        f"tool call {tool_call.name!r} has no call_id; the durable "
+                        "turn cannot correlate its result"
+                    )
+                raw_result = execution.result
+                result_text = str(raw_result)
+                if self.tool_result_transformer is not None:
+                    result_text = self.tool_result_transformer(
+                        tool_call.name,
+                        tool_call.call_id,
+                        result_text,
+                    )
+                tool_results.append(ToolResultInput(
+                    call_id=tool_call.call_id,
+                    tool_name=tool_call.name,
+                    output=result_text,
+                    images=(
+                        tuple(raw_result.images)
+                        if isinstance(raw_result, ImageToolResult)
+                        else ()
+                    ),
+                    ok=(
+                        not isinstance(raw_result, Exception)
+                        and not (
+                            isinstance(raw_result, dict)
+                            and raw_result.get("ok") is False
+                        )
+                    ),
+                    duration_ms=execution.duration_ms,
+                    created_at=response_completed_at,
+                ))
             round_usage = self._usage_data(copy_usage(result.usage))
             self._emit(
                 "agent", name, "agent:round",
@@ -1270,14 +1194,34 @@ class Agent:
             if verbose:
                 print("\n", tool_results, "\n")
 
-            self.context_handler.add_assistant_message(
-                message=result,
-                tool_results=tool_results,
-                usage=round_usage,
+            turn_calls: List[ToolCallInput] = []
+            for tool_call in result.tool_calls:
+                if not tool_call.call_id:
+                    raise ValueError(
+                        f"tool call {tool_call.name!r} has no call_id; the durable "
+                        "turn cannot correlate its result"
+                    )
+                turn_calls.append(ToolCallInput(
+                    call_id=tool_call.call_id,
+                    name=tool_call.name,
+                    arguments=tool_call.arguments,
+                ))
+            turn = AssistantTurnInput(
+                content=result.content,
+                reasoning=result.reasoning_content,
+                tool_calls=tuple(turn_calls),
+                usage=result.usage,
                 model_duration_ms=model_duration_ms,
                 round_duration_ms=round_duration_ms,
                 created_at=response_completed_at,
             )
+
+            self.context_handler.add_assistant_message(
+                turn,
+                tool_results,
+                controller=(control if _supports_force_control(control) else None),
+            )
+            self.context_handler.apply_pending_branch_commands()
             self._drain_internal_usage(name)
 
             # A completed model response and its complete tool batch form the

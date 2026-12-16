@@ -3,6 +3,7 @@ from __future__ import annotations
 from ..multimodal import image_blocks, bounded_resolver
 
 import json
+import inspect
 from typing import Iterable, Mapping, Optional, Sequence
 
 from ..llm_types import LLMOutput, LLMToolCall
@@ -33,7 +34,7 @@ class AnthropicHandler(LLMBackendHandler):
 
         def flush_tool_results() -> None:
             if pending_tool_results:
-                anthropic_messages.append({"role": "user", "content": list(pending_tool_results)})
+                anthropic_messages.append({"role": "user", "content": pending_tool_results.copy()})
                 pending_tool_results.clear()
 
         for msg in messages:
@@ -50,11 +51,13 @@ class AnthropicHandler(LLMBackendHandler):
                 continue
             if role == "tool":
                 tool_call_id = msg.get("tool_call_id", "")
-                pending_tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tool_call_id,
-                    "content": content,
-                })
+                pending_tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tool_call_id,
+                        "content": content,
+                    }
+                )
             elif role == 'assistant' and msg.get('tool_calls'):
                 flush_tool_results()
                 blocks = [{'type': 'text', 'text': content}] if content else []
@@ -145,6 +148,8 @@ class AnthropicHandler(LLMBackendHandler):
         max_tokens: int,
         stream: bool,
         tools=None,
+        thinking_mode: str = "auto",
+        reasoning_effort: str = "auto",
     ):
         anthropic_messages, system_prompt = self.convert_messages(messages)
         kwargs = {
@@ -153,15 +158,36 @@ class AnthropicHandler(LLMBackendHandler):
             "max_tokens": max_tokens,
             "stream": stream,
         }
+        # anthropic-python 1.x removed deprecated sampling parameters from
+        # ``Messages.create``.  Native Anthropic endpoints should therefore
+        # omit temperature when the installed SDK does not declare it, while
+        # custom Anthropic-compatible endpoints (for example DeepSeek) still
+        # need the field in the JSON body.  ``extra_body`` is the SDK's
+        # supported escape hatch for those provider-specific fields.
+        create = self.client.messages.create
+        try:
+            supports_temperature = "temperature" in inspect.signature(create).parameters
+        except (TypeError, ValueError):
+            # Test doubles and unusual SDK wrappers may not expose a
+            # signature; preserve the historical direct-argument behavior.
+            supports_temperature = True
+        extra = dict(self.backend.extra)
+        if not supports_temperature:
+            kwargs.pop("temperature", None)
+            if self.backend.api_url:
+                body = extra.get("extra_body")
+                if not isinstance(body, dict):
+                    body = {}
+                extra["extra_body"] = {**body, "temperature": temperature}
+            # Never pass a deprecated top-level field from backend.extra to a
+            # current SDK either; it would recreate the TypeError above.
+            extra.pop("temperature", None)
         if system_prompt:
             kwargs["system"] = system_prompt
         if tools:
             kwargs["tools"] = tools
-        # Anthropic's official 1.x Messages API removed the temperature
-        # parameter.  Filter it from compatibility extras as well so a
-        # profile cannot reintroduce the unsupported keyword.
-        kwargs.update({key: value for key, value in self.backend.extra.items() if key != "temperature"})
-        return self.client.messages.create(**kwargs)
+        kwargs.update(extra)
+        return create(**kwargs)
 
     def normalize_completion_response(self, response) -> LLMOutput:
         blocks = self._read_field(response, "content", None) or []

@@ -9,18 +9,77 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
+import threading
 import time
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from ..llm_types import LLMOutput, Tool, ToolParameter, ToolSchema
-from ..multimodal import image_reference_markers
+from ..llm_types import (
+    AssistantContextItem,
+    AssistantTurnInput,
+    ContextItem,
+    ContextSummaryItem,
+    RequestMessage,
+    Tool,
+    ToolParameter,
+    ToolSchema,
+    ToolResultInput,
+    UserContextItem,
+)
+from ..multimodal import ImageReference, UserMessage, image_reference_markers
 from .base import ContextHandler
 from .linear import CompactionFetcher, ContextHandlerLinear
+from ..execution.control import ExecutionController
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class _RenderedMessage:
+    """One message projected onto the archival render shape.
+
+    ``linear`` stores durable :class:`ContextItem` entries while
+    ``build_messages`` returns rendered :class:`RequestMessage` values.  Both
+    are converted to this record first, so the renderer handles exactly one
+    type instead of branching on its inputs.
+    """
+
+    role: str
+    content: str
+    images: tuple[ImageReference, ...]
+    tool_calls: tuple[tuple[str, tuple[ImageReference, ...]], ...]
+
+
+_INDEX_LOCKS: dict[Path, threading.RLock] = {}
+_INDEX_LOCKS_GUARD = threading.Lock()
+
+
+def _index_lock(path: Path) -> threading.RLock:
+    """Return the process-local lock protecting one archive INDEX.md."""
+    key = path.resolve()
+    with _INDEX_LOCKS_GUARD:
+        return _INDEX_LOCKS.setdefault(key, threading.RLock())
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Publish one UTF-8 text file without exposing a partial write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 _CLASSIFY_PROMPT = (
     "You are a conversation archivist. Given the root INDEX.md of a "
@@ -192,31 +251,28 @@ class RetrievedContextHandler(ContextHandler):
 
     def add_assistant_message(
         self,
-        message: LLMOutput,
-        tool_results: dict[str, str] | None = None,
+        turn: AssistantTurnInput,
+        tool_results: Sequence[ToolResultInput] = (),
         *,
-        usage: dict[str, int] | None = None,
-        model_duration_ms: int | None = None,
-        round_duration_ms: int | None = None,
-        created_at: float | None = None,
+        controller: ExecutionController | None = None,
     ) -> None:
         self.linear.add_assistant_message(
-            message, tool_results,
-            usage=usage,
-            model_duration_ms=model_duration_ms,
-            round_duration_ms=round_duration_ms,
-            created_at=created_at,
+            turn,
+            tool_results,
+            controller=controller,
         )
 
-    def build_messages(self) -> list[dict[str, Any]]:
+    def build_messages(self, *, system_prompt: str | None = None) -> list[RequestMessage]:
         """Build messages: retrieved as **user** role (P0-I), then linear."""
-        messages: list[dict[str, Any]] = []
+        messages: list[RequestMessage] = []
+        if system_prompt:
+            messages.append(RequestMessage(role="system", content=system_prompt))
 
         if self.retrieved:
-            messages.append({
-                "role": "user",
-                "content": _render_retrieved_memory(self.retrieved),
-            })
+            messages.append(RequestMessage(
+                role="user",
+                content=_render_retrieved_memory(self.retrieved),
+            ))
 
         messages.extend(self.linear.build_messages())
         return messages
@@ -296,7 +352,7 @@ class RetrievedContextHandler(ContextHandler):
         if self._has_retrieved:
             # "auto" allows re-retrieval after compaction.
             if self.retrieval_trigger == "auto":
-                current_gen = getattr(self.linear, "compaction_generation", 0)
+                current_gen = self.linear.compaction_generation
                 if current_gen > self._last_compaction_gen:
                     self._has_retrieved = False
                     self._last_compaction_gen = current_gen
@@ -436,7 +492,7 @@ class RetrievedContextHandler(ContextHandler):
         filepath = target_dir / filename
 
         try:
-            filepath.write_text(session_md, encoding="utf-8")
+            _write_text_atomic(filepath, session_md)
         except OSError as exc:
             return False, None, f"Write failed: {exc}"
 
@@ -468,31 +524,21 @@ class RetrievedContextHandler(ContextHandler):
         """
         parts = []
 
-        abstract = getattr(self.linear, "abstract", None)
+        abstract = self.linear.abstract
         if abstract is not None:
-            try:
-                parts.append(f"## Earlier Context (Compacted)\n\n{abstract.abstract_msg}")
-            except AttributeError:
-                pass
+            parts.append(f"## Earlier Context (Compacted)\n\n{abstract.abstract}")
 
-        msgs = getattr(self.linear, "messages", [])
+        msgs = self.linear.messages
         if msgs:
-            rendered = []
-            for m in msgs:
-                if not hasattr(m, "role") or not hasattr(m, "content"):
-                    continue
-                rendered.append({
-                    "role": m.role,
-                    "content": m.content,
-                    "images": list(getattr(m, "images", []) or []),
-                    "tool_calls": [
-                        {"name": ti.call.name, "images": list(getattr(ti, "images", []) or [])}
-                        for ti in (getattr(m, "tool_calls", []) or [])
-                    ],
-                })
-            parts.append(self._messages_to_text(rendered))
-        elif hasattr(self.linear, "build_messages"):
-            parts.append(self._messages_to_text(self.linear.build_messages()))
+            parts.append(
+                self._messages_to_text([self._render_context(m) for m in msgs])
+            )
+        else:
+            parts.append(
+                self._messages_to_text(
+                    [self._render_request(m) for m in self.linear.build_messages()]
+                )
+            )
 
         return "\n\n".join(parts)
 
@@ -658,45 +704,97 @@ class RetrievedContextHandler(ContextHandler):
             "tags": list(metadata["tags"]) if isinstance(metadata.get("tags"), list) else [],
         }
 
+    def _render_context(self, item: ContextItem) -> "_RenderedMessage":
+        """Project one durable context item onto the archival render shape."""
+        match item.kind:
+            case "user":
+                user = cast(UserContextItem, item)
+                return _RenderedMessage(
+                    role="user",
+                    content=user.content,
+                    images=tuple(user.images),
+                    tool_calls=(),
+                )
+            case "assistant":
+                assistant = cast(AssistantContextItem, item)
+                tool_calls: list[tuple[str, tuple[ImageReference, ...]]] = []
+                for call in assistant.tool_calls:
+                    result = (
+                        self.linear.resolve_tool_result(call.result_id)
+                        if call.result_id is not None
+                        else None
+                    )
+                    tool_calls.append((
+                        call.name,
+                        tuple(result.images) if result is not None else (),
+                    ))
+                return _RenderedMessage(
+                    role="assistant",
+                    content=assistant.content,
+                    images=(),
+                    tool_calls=tuple(tool_calls),
+                )
+            case "summary":
+                summary = cast(ContextSummaryItem, item)
+                return _RenderedMessage(
+                    role="system",
+                    content=summary.abstract,
+                    images=(),
+                    tool_calls=(),
+                )
+        raise ValueError(f"unsupported context item kind: {item.kind!r}")
+
     @staticmethod
-    def _messages_to_text(messages: list[dict[str, Any]]) -> str:
-        parts = []
-        for msg in messages:
-            role = msg.get("role", "")
-            content = msg.get("content", "") or ""
-            if role == "user":
-                parts.append(f"## User\n\n{content}{_image_markers(msg.get('images'))}")
-            elif role == "assistant":
-                parts.append(f"## Assistant\n\n{content}{_image_markers(msg.get('images'))}")
-                for tc in msg.get("tool_calls", []):
-                    parts.append(f"[Tool: {tc.get('name', '?')}]{_image_markers(tc.get('images'))}")
-            elif role == "tool":
-                parts.append(f"[Tool result: {content[:2000]}]{_image_markers(msg.get('images'))}")
+    def _render_request(message: RequestMessage) -> "_RenderedMessage":
+        """Project one rendered request message onto the archival render shape."""
+        return _RenderedMessage(
+            role=message.role,
+            content=message.content or "",
+            images=tuple(message.images),
+            tool_calls=tuple((call.name, ()) for call in message.tool_calls),
+        )
+
+    @staticmethod
+    def _messages_to_text(messages: Sequence["_RenderedMessage"]) -> str:
+        """Flatten one archival render shape into retrieval text."""
+        parts: list[str] = []
+        for message in messages:
+            images = _image_markers(message.images)
+            if message.role == "user":
+                parts.append(f"## User\n\n{message.content}{images}")
+            elif message.role == "assistant":
+                parts.append(f"## Assistant\n\n{message.content}{images}")
+                for name, call_images in message.tool_calls:
+                    parts.append(f"[Tool: {name}]{_image_markers(call_images)}")
+            elif message.role == "tool":
+                parts.append(
+                    f"[Tool result: {str(message.content)[:2000]}]{images}"
+                )
         return "\n\n".join(parts)
 
     @staticmethod
     def _update_index(index_path: Path, filename: str, topic: str, reason: str) -> None:
         entry = f"- [{topic}]({filename}) — {reason}\n"
-        if index_path.exists():
-            existing = index_path.read_text(encoding="utf-8")
-            link = f"]({filename})"
-            if link in existing:
-                lines = existing.splitlines()
-                index_path.write_text(
-                    "\n".join(
-                        entry.rstrip() if link in line else line
-                        for line in lines
-                    ) + "\n",
-                    encoding="utf-8",
+        with _index_lock(index_path):
+            if index_path.exists():
+                existing = index_path.read_text(encoding="utf-8")
+                link = f"]({filename})"
+                if link in existing:
+                    lines = existing.splitlines()
+                    _write_text_atomic(
+                        index_path,
+                        "\n".join(
+                            entry.rstrip() if link in line else line
+                            for line in lines
+                        ) + "\n",
+                    )
+                    return
+                _write_text_atomic(index_path, existing.rstrip() + "\n" + entry)
+            else:
+                _write_text_atomic(
+                    index_path,
+                    f"# {index_path.parent.name}\n\n{entry}",
                 )
-                return
-            index_path.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
-        else:
-            index_path.parent.mkdir(parents=True, exist_ok=True)
-            index_path.write_text(
-                f"# {index_path.parent.name}\n\n{entry}",
-                encoding="utf-8",
-            )
 
     @staticmethod
     def _slugify(text: str) -> str:

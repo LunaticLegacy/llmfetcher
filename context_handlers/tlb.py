@@ -1,12 +1,14 @@
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import override, Optional, List, Dict, Any
+from typing import override, List, Sequence
 from pathlib import Path
 
 from .base import ContextHandler
 from ..rag_module_tlb.core import TLBRAGHandler
 from ..llm_fetcher import LLMFetcher
-from ..llm_types import LLMOutput
+from ..llm_types import AssistantTurnInput, RequestMessage, ToolResultInput
+from ..multimodal import UserMessage
+from ..execution.control import ExecutionController
 
 
 class PathStatus(Enum):
@@ -60,38 +62,31 @@ class TLBContextHandler(ContextHandler):
     @override
     def add_assistant_message(
         self,
-        message: LLMOutput,
-        tool_results: Optional[Dict[str, str]] = None,
+        turn: AssistantTurnInput,
+        tool_results: Sequence[ToolResultInput] = (),
         *,
-        usage: Optional[Dict[str, int]] = None,
-        model_duration_ms: Optional[int] = None,
-        round_duration_ms: Optional[int] = None,
-        created_at: Optional[float] = None,
+        controller: ExecutionController | None = None,
     ) -> None:
         """Record an LLM response into the conversation history.
 
+        This handler is a placeholder and intentionally stores nothing.
+
         Args:
-            message: The output produced by the LLM (includes content,
-                     tool calls, usage, etc.).
-            tool_results:
-                Mapping from ``call_id`` to execution result text.
-                When provided, each tool call in *message* is paired
-                with its result so that future ``build_messages`` calls
-                can emit the ``{"role": "tool", ...}`` feedback turn.
+            turn: The output produced by the LLM, with its calls, usage and
+                timing.
+            tool_results: Completed results for the calls in *turn*.
+            controller: Optional cancellation source.
         """
 
     @override
-    def build_messages(self) -> List[Dict[str, Any]]:
+    def build_messages(self, *, system_prompt: str | None = None) -> List[RequestMessage]:
         """Build context messages for an LLM request.
 
-        Returns the stored conversation history (excluding system prompt
-        and the current user message) as a list of API-compatible dicts.
-        The caller (``LLMFetcher``) is responsible for prepending the
-        system prompt and appending the current user message.
+        Returns the complete provider-neutral request sequence. The system
+        prompt is included here so composed handlers control semantic order.
 
         Returns:
-            A list of message dicts (``{"role": ..., "content": ...}``),
-            with ``tool_calls`` embedded where applicable.
+            A complete provider-neutral request message sequence.
         """
 
 
