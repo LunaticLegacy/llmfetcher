@@ -598,6 +598,7 @@ class ExecutionGraph:
 
         A single failed hook does not crash the execution.
         """
+        message = "" if message is None else str(message)
         self._record_node_state(agent_name, event_type, message, data)
         event = ExecutionEvent(
             source=source,
@@ -1797,7 +1798,7 @@ class ExecutionGraph:
 
                     self._emit(
                         "graph", agent_name, "agent:submitted",
-                        message,
+                        str(message),
                     )
 
                     run_kwargs: dict[str, Any] = {"control": control_for(agent_name)}
