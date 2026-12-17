@@ -74,9 +74,10 @@ No background format conversion or hidden provider retry accounting is performed
 | [base.py](base.py#L336) | `ContextHandler.save` | `path: str \| Path` | `bool` | Save context from disk. |
 | [base.py](base.py#L348) | `ContextHandler.load` | `path: str \| Path` | `bool` | Load context from disk. |
 | [base.py](base.py#L360) | `ContextHandler.clear_context` | `None` | `bool` | Clear context. |
-| [compaction_history.py](compaction_history.py#L11) | `CompactionAttemptObserver.started` | `backend: Any, request: Any` | `Any` | Implement `CompactionAttemptObserver.started`. |
-| [compaction_history.py](compaction_history.py#L15) | `CompactionAttemptObserver.completed` | `text: Any, usage: Any` | `Any` | Implement `CompactionAttemptObserver.completed`. |
-| [compaction_history.py](compaction_history.py#L20) | `CompactionAttemptObserver.failed` | `error: Any, text: Any` | `Any` | Implement `CompactionAttemptObserver.failed`. |
+| [compaction_history.py](compaction_history.py#L13) | `CompactionAttemptObserver.started` | `backend: Any, request: Any` | `Any` | Implement `CompactionAttemptObserver.started`. |
+| [compaction_history.py](compaction_history.py#L20) | `CompactionAttemptObserver.completed` | `text: Any, usage: Any` | `Any` | Implement `CompactionAttemptObserver.completed`. |
+| [compaction_history.py](compaction_history.py#L28) | `CompactionAttemptObserver.failed` | `error: Any, text: Any` | `Any` | Implement `CompactionAttemptObserver.failed`. |
+| [compaction_history.py](compaction_history.py#L35) | `CompactionAttemptObserver._emit` | `event_type: Any, data: Any` | `Any` | Implement `CompactionAttemptObserver._emit`. |
 | [composer.py](composer.py#L77) | `ContextSource.source_id` | `None` | `str` | Return the stable source identity with no setter. |
 | [composer.py](composer.py#L85) | `ContextSource.build_blocks` | `snapshot: ContextSnapshot` | `Sequence[ContextBlock]` | Project source state into request blocks. |
 | [composer.py](composer.py#L93) | `ContextHandlerPort.limit_tool_result_messages` | `messages: list[RequestMessage]` | `list[RequestMessage]` | Bound tool-result text for the outgoing model request. |
@@ -198,7 +199,7 @@ No background format conversion or hidden provider retry accounting is performed
 | [archive_retrieval.py](archive_retrieval.py#L46) | `ArchiveEvidence` | `timeline_start: int, timeline_end: int, role: str, score: float, text: str, matched_terms: tuple[str, ...]` | `object` | A bounded, display-safe projection of one archived context record. |
 | [archive_retrieval.py](archive_retrieval.py#L64) | `ArchiveRetrievalResult` | `query: str, evidence: tuple[ArchiveEvidence, ...], scanned_records: int` | `object` | Result metadata plus bounded evidence suitable for later injection. |
 | [base.py](base.py#L72) | `ContextHandler` | `None` | `ABC` | Manages conversational state and exposes it as a context source. |
-| [compaction_history.py](compaction_history.py#L6) | `CompactionAttemptObserver` | `store: Any, compaction_id: Any, logical: Any` | `object` | Provide `CompactionAttemptObserver` behavior. |
+| [compaction_history.py](compaction_history.py#L7) | `CompactionAttemptObserver` | `store: Any, compaction_id: Any, logical: Any, event_hook: Any` | `object` | Provide `CompactionAttemptObserver` behavior. |
 | [composer.py](composer.py#L12) | `ContextPosition` | `None` | `IntEnum` | Canonical position of a block in the assembled request. |
 | [composer.py](composer.py#L29) | `ContextBlock` | `role: MessageRole, content: str, source: str, position: 'ContextPosition', priority: int, persistent: bool, enabled: bool, metadata: Mapping[str, JsonValue], message: RequestMessage \| None` | `object` | One bounded semantic contribution to a model request. |
 | [composer.py](composer.py#L56) | `ContextBlockSource` | `source: str, position: 'ContextPosition'` | `object` | One block source a handler can emit, whether or not it emits one now. |

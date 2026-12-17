@@ -136,6 +136,8 @@ observation without changing ordinary request callbacks. JSON mirrors can lag a
 committed database. See context_handlers/INDEX.md. Existing current-format contexts
 are not automatically converted; Sage/custom storage retain their own contracts.
 
+Trace dispatch v1: Agent events carry invocation_id / trace_call_id / trace_attempt_id; provider-neutral snapshots preserve ordered messages/tools. Each observed retry/fallback gets its own attempt. Compaction observers emit internal_request/response/failed. TracePersistenceError propagates through required hooks; optional hooks remain isolated.
+
 <!-- BEGIN GENERATED SYMBOL MAP -->
 
 ## Function Map
@@ -145,31 +147,34 @@ are not automatically converted; Sage/custom storage retain their own contracts.
 | [agent/control.py](agent/control.py#L8) | `_supports_force_control` | `control: object` | `bool` | Return whether one cooperative control can cancel provider resources. |
 | [agent/control.py](agent/control.py#L36) | `AgentRunControl.should_stop` | `None` | `bool` | Return whether the Agent should stop at the current safe boundary. |
 | [agent/control.py](agent/control.py#L40) | `AgentRunControl.drain_steers` | `None` | `list[str]` | Return and consume queued user steering messages in FIFO order. |
-| [agent/core.py](agent/core.py#L203) | `Agent.add_hook` | `hook: ExecutionHook` | `None` | Register an execution-event receiver. |
-| [agent/core.py](agent/core.py#L214) | `Agent.remove_hook` | `hook: ExecutionHook` | `bool` | Unregister one execution-event receiver. |
-| [agent/core.py](agent/core.py#L229) | `Agent.request_completion` | `None` | `None` | Request completion after the active model-and-tool step finishes. |
-| [agent/core.py](agent/core.py#L242) | `Agent.request_turn_stop` | `reason: str` | `None` | Request a normal boundary from the reserved ``stop_turn`` tool. |
-| [agent/core.py](agent/core.py#L257) | `Agent.add_stop_turn_tool` | `None` | `bool` | Register the reserved model-visible control tool for ending a turn. |
-| [agent/core.py](agent/core.py#L266) | `Agent._create_stop_turn_tool` | `None` | `Tool` | Create the reserved model-visible control tool for ending a turn. |
-| [agent/core.py](agent/core.py#L294) | `Agent._set_outcome` | `termination: AgentRunTermination, rounds: int, detail: str, output: LLMOutput \| None` | `AgentRunOutcome` | Record and publish the single explicit terminal result of this run. |
-| [agent/core.py](agent/core.py#L321) | `Agent.set_context_threshold` | `max_context_threshold: int, persist: bool` | `bool` | Update the compaction threshold used by this Agent's context. |
-| [agent/core.py](agent/core.py#L359) | `Agent._emit` | `source: str, agent_name: str, event_type: str, message: str, data: Any` | `None` | Send one event to each registered hook, isolating hook failures. |
-| [agent/core.py](agent/core.py#L393) | `Agent._compaction_event_hook` | `event_type: str, message: str, data: dict` | `None` | Publish a context-handler compaction lifecycle event. |
-| [agent/core.py](agent/core.py#L417) | `Agent._usage_data` | `usage: TokenUsage` | `dict[str, int]` | Serialize every normalized usage dimension for durable events. |
-| [agent/core.py](agent/core.py#L428) | `Agent._request_index` | `request: RemoteRequestSnapshot, round_idx: int` | `RequestIndex` | Build a durable, content-free index for one remote LLM request. |
-| [agent/core.py](agent/core.py#L482) | `Agent._request_content` | `request: RemoteRequestSnapshot, round_idx: int` | `RequestContent` | Build a capped, readable preview of one dispatch-ready request. |
-| [agent/core.py](agent/core.py#L518) | `Agent._drain_internal_usage` | `name: str` | `None` | Publish and aggregate each hidden LLM call once, if supported. |
-| [agent/core.py](agent/core.py#L533) | `Agent.add_tool` | `tool: Tool` | `bool` | Register one callable tool on this Agent. |
-| [agent/core.py](agent/core.py#L544) | `Agent.add_tools` | `tools: List[Tool]` | `bool` | Register a batch of tools in the supplied order. |
-| [agent/core.py](agent/core.py#L564) | `Agent._build_prompt` | `None` | `str` | Return the system prompt without serializing registered tools into it. |
-| [agent/core.py](agent/core.py#L578) | `Agent._save_context` | `None` | `bool` | Persist the current context when this Agent has a storage path. |
-| [agent/core.py](agent/core.py#L609) | `Agent.compact_context` | `control: AgentRunControl \| None` | `bool` | Run the same cancellable compactor used by automatic compaction. |
-| [agent/core.py](agent/core.py#L622) | `Agent._compact_for_image_budget` | `control: AgentRunControl \| None` | `bool` | Compact before the next request reaches the image-count guard. |
-| [agent/core.py](agent/core.py#L648) | `Agent._fetch_model_with_force_stop` | `control: AgentRunControl \| None, **fetch_kwargs: Any` | `LLMOutput` | Fetch one model response, allowing a terminal browser force-stop. |
-| [agent/core.py](agent/core.py#L680) | `Agent._stream_model_response` | `name: str, round_idx: int, control: AgentRunControl \| None, **fetch_kwargs: Any` | `LLMOutput` | Stream one provider response, emit deltas, and rebuild its final form. |
-| [agent/core.py](agent/core.py#L792) | `Agent.run` | `message: str, max_rounds: int \| None, temperature: float \| None, max_tokens: int \| None, verbose: bool, control: AgentRunControl \| None, stream: bool \| None, thinking_mode: str \| None, reasoning_effort: str \| None` | `LLMOutput` | Run the Agent until one explicit terminal outcome is reached. |
-| [agent/core.py](agent/core.py#L1354) | `Agent.close` | `None` | `None` | Release sub-interpreter resources held by the tool executor. |
-| [agent/core.py](agent/core.py#L1358) | `Agent.clear_context` | `None` | `None` | Clear context. |
+| [agent/core.py](agent/core.py#L45) | `_trace_invocation` | `method: Any` | `Any` | Implement `_trace_invocation`. |
+| [agent/core.py](agent/core.py#L221) | `Agent.add_hook` | `hook: ExecutionHook` | `None` | Register an execution-event receiver. |
+| [agent/core.py](agent/core.py#L232) | `Agent.remove_hook` | `hook: ExecutionHook` | `bool` | Unregister one execution-event receiver. |
+| [agent/core.py](agent/core.py#L247) | `Agent.request_completion` | `None` | `None` | Request completion after the active model-and-tool step finishes. |
+| [agent/core.py](agent/core.py#L260) | `Agent.request_turn_stop` | `reason: str` | `None` | Request a normal boundary from the reserved ``stop_turn`` tool. |
+| [agent/core.py](agent/core.py#L275) | `Agent.add_stop_turn_tool` | `None` | `bool` | Register the reserved model-visible control tool for ending a turn. |
+| [agent/core.py](agent/core.py#L284) | `Agent._create_stop_turn_tool` | `None` | `Tool` | Create the reserved model-visible control tool for ending a turn. |
+| [agent/core.py](agent/core.py#L312) | `Agent._set_outcome` | `termination: AgentRunTermination, rounds: int, detail: str, output: LLMOutput \| None` | `AgentRunOutcome` | Record and publish the single explicit terminal result of this run. |
+| [agent/core.py](agent/core.py#L339) | `Agent.set_context_threshold` | `max_context_threshold: int, persist: bool` | `bool` | Update the compaction threshold used by this Agent's context. |
+| [agent/core.py](agent/core.py#L377) | `Agent._emit` | `source: str, agent_name: str, event_type: str, message: str, data: Any` | `None` | Send one event to each registered hook, isolating hook failures. |
+| [agent/core.py](agent/core.py#L415) | `Agent._compaction_event_hook` | `event_type: str, message: str, data: dict` | `None` | Publish a context-handler compaction lifecycle event. |
+| [agent/core.py](agent/core.py#L444) | `Agent._usage_data` | `usage: TokenUsage` | `dict[str, int]` | Serialize every normalized usage dimension for durable events. |
+| [agent/core.py](agent/core.py#L455) | `Agent._request_index` | `request: RemoteRequestSnapshot, round_idx: int` | `RequestIndex` | Build a durable, content-free index for one remote LLM request. |
+| [agent/core.py](agent/core.py#L509) | `Agent._request_content` | `request: RemoteRequestSnapshot, round_idx: int` | `RequestContent` | Build a capped, readable preview of one dispatch-ready request. |
+| [agent/core.py](agent/core.py#L545) | `Agent._trace_request` | `name: Any, round_idx: Any, request: Any` | `Any` | Implement `Agent._trace_request`. |
+| [agent/core.py](agent/core.py#L557) | `Agent._trace_tool` | `key: Any` | `Any` | Implement `Agent._trace_tool`. |
+| [agent/core.py](agent/core.py#L560) | `Agent._drain_internal_usage` | `name: str` | `None` | Publish and aggregate each hidden LLM call once, if supported. |
+| [agent/core.py](agent/core.py#L578) | `Agent.add_tool` | `tool: Tool` | `bool` | Register one callable tool on this Agent. |
+| [agent/core.py](agent/core.py#L589) | `Agent.add_tools` | `tools: List[Tool]` | `bool` | Register a batch of tools in the supplied order. |
+| [agent/core.py](agent/core.py#L609) | `Agent._build_prompt` | `None` | `str` | Return the system prompt without serializing registered tools into it. |
+| [agent/core.py](agent/core.py#L623) | `Agent._save_context` | `None` | `bool` | Persist the current context when this Agent has a storage path. |
+| [agent/core.py](agent/core.py#L654) | `Agent.compact_context` | `control: AgentRunControl \| None` | `bool` | Run the same cancellable compactor used by automatic compaction. |
+| [agent/core.py](agent/core.py#L667) | `Agent._compact_for_image_budget` | `control: AgentRunControl \| None` | `bool` | Compact before the next request reaches the image-count guard. |
+| [agent/core.py](agent/core.py#L693) | `Agent._fetch_model_with_force_stop` | `control: AgentRunControl \| None, **fetch_kwargs: Any` | `LLMOutput` | Fetch one model response, allowing a terminal browser force-stop. |
+| [agent/core.py](agent/core.py#L725) | `Agent._stream_model_response` | `name: str, round_idx: int, control: AgentRunControl \| None, **fetch_kwargs: Any` | `LLMOutput` | Stream one provider response, emit deltas, and rebuild its final form. |
+| [agent/core.py](agent/core.py#L842) | `Agent.run` | `message: str, max_rounds: int \| None, temperature: float \| None, max_tokens: int \| None, verbose: bool, control: AgentRunControl \| None, stream: bool \| None, thinking_mode: str \| None, reasoning_effort: str \| None` | `LLMOutput` | Run the Agent until one explicit terminal outcome is reached. |
+| [agent/core.py](agent/core.py#L1420) | `Agent.close` | `None` | `None` | Release sub-interpreter resources held by the tool executor. |
+| [agent/core.py](agent/core.py#L1424) | `Agent.clear_context` | `None` | `None` | Clear context. |
 | [agent/models.py](agent/models.py#L40) | `AgentRunOutcome.to_dict` | `None` | `dict[str, Any]` | Return the credential-free terminal fields for lifecycle events. |
 | [agent/request_preview.py](agent/request_preview.py#L6) | `_tool_result_text` | `value: Any` | `str` | Return the complete tool-result string supplied back to the model. |
 | [cli.py](cli.py#L58) | `_load_tools` | `names: list[str]` | `list[Tool]` | Import and call tool factories by short name. |
@@ -201,10 +206,10 @@ are not automatically converted; Sage/custom storage retain their own contracts.
 | [llm_fetcher.py](llm_fetcher.py#L453) | `LLMFetcher.abort_active_requests` | `None` | `int` | Close provider transports for this terminal force-stop. |
 | [llm_fetcher.py](llm_fetcher.py#L477) | `LLMFetcher.prepare_request` | `msg: str, system_prompt: Optional[str], temperature: float, max_tokens: int, thinking_mode: str, reasoning_effort: str, context_handler: Optional[ContextHandler], context_composer: Optional[ContextComposer], backend_name: Optional[str], tools: Optional[Sequence[ToolDefinition]], stream: bool` | `RemoteRequestSnapshot` | Build the first dispatch-ready request without provider I/O. |
 | [llm_fetcher.py](llm_fetcher.py#L521) | `LLMFetcher.fetch` | `msg: str, system_prompt: Optional[str], temperature: float, max_tokens: int, thinking_mode: str, reasoning_effort: str, context_handler: Optional[ContextHandler], context_composer: Optional[ContextComposer], backend_name: Optional[str], tools: Optional[Sequence[ToolDefinition]], on_request: Optional[Callable[[RemoteRequestSnapshot], None]], on_retry: Optional[Callable[[int], None]], controller: ExecutionController \| None` | `LLMOutput` | Execute a non-streaming completion with backend fallback and retry. |
-| [llm_fetcher.py](llm_fetcher.py#L659) | `LLMFetcher.fetch_stream` | `msg: str, system_prompt: Optional[str], temperature: float, max_tokens: int, thinking_mode: str, reasoning_effort: str, output_reasoning: bool, context_handler: Optional[ContextHandler], context_composer: Optional[ContextComposer], backend_name: Optional[str], tools: Optional[Sequence[ToolDefinition]], on_request: Optional[Callable[[RemoteRequestSnapshot], None]], on_retry: Optional[Callable[[int], None]], usage_sink: Optional[TokenUsage], attempt_observer: Any, controller: ExecutionController \| None` | `Generator[str, None]` | Execute a streaming completion with backend fallback and retry. |
-| [llm_fetcher.py](llm_fetcher.py#L830) | `LLMFetcher._prepare_backend_request` | `backend: LLMBackendConfig, messages: List[JsonObject], temperature: float, max_tokens: int, tools: Optional[Sequence[ToolDefinition]], stream: bool, thinking_mode: str, reasoning_effort: str, include_tool_name_map: bool` | `tuple[LLMBackendHandler, RemoteRequestSnapshot] \| tuple[LLMBackendHandler, RemoteRequestSnapshot, tuple[dict[str, str], dict[str, str]]]` | Prepare one backend's tool schemas and safe request snapshot. |
-| [llm_fetcher.py](llm_fetcher.py#L892) | `LLMFetcher._max_attempts` | `backend: LLMBackendConfig` | `int` | Return the number of times to attempt a request for a backend. |
-| [llm_fetcher.py](llm_fetcher.py#L907) | `LLMFetcher._build_messages` | `msg: str, system_prompt: Optional[str], context: Optional[ContextHandler], composer: Optional[ContextComposer]` | `List[JsonObject]` | Build the request messages, delegating history to a context handler. |
+| [llm_fetcher.py](llm_fetcher.py#L661) | `LLMFetcher.fetch_stream` | `msg: str, system_prompt: Optional[str], temperature: float, max_tokens: int, thinking_mode: str, reasoning_effort: str, output_reasoning: bool, context_handler: Optional[ContextHandler], context_composer: Optional[ContextComposer], backend_name: Optional[str], tools: Optional[Sequence[ToolDefinition]], on_request: Optional[Callable[[RemoteRequestSnapshot], None]], on_retry: Optional[Callable[[int], None]], usage_sink: Optional[TokenUsage], attempt_observer: Any, controller: ExecutionController \| None` | `Generator[str, None]` | Execute a streaming completion with backend fallback and retry. |
+| [llm_fetcher.py](llm_fetcher.py#L833) | `LLMFetcher._prepare_backend_request` | `backend: LLMBackendConfig, messages: List[JsonObject], temperature: float, max_tokens: int, tools: Optional[Sequence[ToolDefinition]], stream: bool, thinking_mode: str, reasoning_effort: str, include_tool_name_map: bool` | `tuple[LLMBackendHandler, RemoteRequestSnapshot] \| tuple[LLMBackendHandler, RemoteRequestSnapshot, tuple[dict[str, str], dict[str, str]]]` | Prepare one backend's tool schemas and safe request snapshot. |
+| [llm_fetcher.py](llm_fetcher.py#L896) | `LLMFetcher._max_attempts` | `backend: LLMBackendConfig` | `int` | Return the number of times to attempt a request for a backend. |
+| [llm_fetcher.py](llm_fetcher.py#L911) | `LLMFetcher._build_messages` | `msg: str, system_prompt: Optional[str], context: Optional[ContextHandler], composer: Optional[ContextComposer]` | `List[JsonObject]` | Build the request messages, delegating history to a context handler. |
 | [llm_types/context_records.py](llm_types/context_records.py#L34) | `ContextItemId.__post_init__` | `None` | `None` | Reject an empty identity instead of accepting an unusable record. |
 | [llm_types/context_records.py](llm_types/context_records.py#L44) | `ContextItemId.new` | `None` | `'ContextItemId'` | Mint a fresh identity for a newly written context item. |
 | [llm_types/context_records.py](llm_types/context_records.py#L59) | `ToolResultId.__post_init__` | `None` | `None` | Reject an empty identity instead of accepting an unusable reference. |
@@ -219,8 +224,8 @@ are not automatically converted; Sage/custom storage retain their own contracts.
 | [llm_types/messages.py](llm_types/messages.py#L150) | `LLMOutput.text` | `None` | `str` | Alias for assistant text content. |
 | [llm_types/messages.py](llm_types/messages.py#L154) | `LLMOutput.__str__` | `None` | `str` | Return the assistant content for debug printing and logging. |
 | [llm_types/messages.py](llm_types/messages.py#L188) | `LLMContextCompacted.__str__` | `None` | `str` | Implement `LLMContextCompacted.__str__`. |
-| [llm_types/request.py](llm_types/request.py#L39) | `RemoteRequestSnapshot.to_dict` | `None` | `JsonObject` | Return the JSON-safe event payload used by application hosts. |
-| [llm_types/request.py](llm_types/request.py#L80) | `LLMBackendConfig.__str__` | `None` | `str` | Render the backend config in a compact human-readable form. |
+| [llm_types/request.py](llm_types/request.py#L41) | `RemoteRequestSnapshot.to_dict` | `None` | `JsonObject` | Return the JSON-safe event payload used by application hosts. |
+| [llm_types/request.py](llm_types/request.py#L82) | `LLMBackendConfig.__str__` | `None` | `str` | Render the backend config in a compact human-readable form. |
 | [llm_types/tools.py](llm_types/tools.py#L42) | `ToolSchema.to_dict` | `None` | `JsonObject` | Convert this schema to an isolated JSON-ready mapping. |
 | [llm_types/tools.py](llm_types/tools.py#L82) | `Tool.__str__` | `None` | `Any` | Implement `Tool.__str__`. |
 | [model_discovery.py](model_discovery.py#L34) | `_validate_url` | `value: str` | `str` | Implement `_validate_url`. |
@@ -258,7 +263,7 @@ are not automatically converted; Sage/custom storage retain their own contracts.
 | Source | Class | Constructor / field input types | Base(s) | Semantics |
 |---|---|---|---|---|
 | [agent/control.py](agent/control.py#L28) | `AgentRunControl` | `None` | `Protocol` | Describe cooperative controls read between completed Agent steps. |
-| [agent/core.py](agent/core.py#L45) | `Agent` | `llm_fetcher: LLMFetcher, system_prompt: str, max_concurrency: int, max_context_threshold: int, context_path: Optional[str \| Path], context_handler: Optional[ContextHandler], default_max_rounds: int, default_max_tokens: int, default_temperature: float, enable_stop_turn: bool, default_stream: bool, output_reasoning: bool, thinking_mode: str, reasoning_effort: str, tool_result_context_limit: int, tool_result_transformer: Callable[[str, str, str], str] \| None, context_providers: tuple[ContextProvider, ...], context_block_order: Mapping[str, int] \| None` | `object` | Provide `Agent` behavior. |
+| [agent/core.py](agent/core.py#L63) | `Agent` | `llm_fetcher: LLMFetcher, system_prompt: str, max_concurrency: int, max_context_threshold: int, context_path: Optional[str \| Path], context_handler: Optional[ContextHandler], default_max_rounds: int, default_max_tokens: int, default_temperature: float, enable_stop_turn: bool, default_stream: bool, output_reasoning: bool, thinking_mode: str, reasoning_effort: str, tool_result_context_limit: int, tool_result_transformer: Callable[[str, str, str], str] \| None, context_providers: tuple[ContextProvider, ...], context_block_order: Mapping[str, int] \| None` | `object` | Provide `Agent` behavior. |
 | [agent/errors.py](agent/errors.py#L6) | `AgentRunStopped` | `message: str, last_output: LLMOutput \| None` | `RuntimeError` | Signal a cooperative stop after durable completion of one Agent step. |
 | [agent/errors.py](agent/errors.py#L24) | `AgentRunLimitReached` | `None` | `RuntimeError` | Signal that an Agent exhausted its round budget before a terminal result. |
 | [agent/errors.py](agent/errors.py#L32) | `ContextLoadError` | `None` | `RuntimeError` | Signal that an existing Agent checkpoint could not be restored. |
@@ -269,6 +274,7 @@ are not automatically converted; Sage/custom storage retain their own contracts.
 | [agent/models.py](agent/models.py#L90) | `RequestContentMessage` | `role: str, content: str, characters: int, truncated: bool` | `object` | One capped context message retained only for the console ledger. |
 | [agent/models.py](agent/models.py#L107) | `RequestContent` | `round: int, model: str, messages: list[RequestContentMessage], omitted_messages: int` | `object` | Capped, readable preview of one dispatch-ready request. |
 | [events.py](events.py#L16) | `ExecutionEvent` | `timestamp: float, source: str, agent_name: str, event_type: str, message: str, data: Any` | `object` | Immutable event emitted during swarm execution. |
+| [events.py](events.py#L44) | `TracePersistenceError` | `None` | `RuntimeError` | Required trace persistence failed; execution must not continue silently. |
 | [llm_fetcher.py](llm_fetcher.py#L67) | `_ModelDumpable` | `None` | `Protocol` | A provider payload that can render itself as a plain mapping. |
 | [llm_fetcher.py](llm_fetcher.py#L103) | `StreamUsageCapture` | `None` | `object` | Per-call mutable capture of raw provider usage from one stream. |
 | [llm_fetcher.py](llm_fetcher.py#L151) | `RequestObservationError` | `None` | `RuntimeError` | A required durable observation failed; do not retry provider I/O. |
@@ -296,8 +302,8 @@ are not automatically converted; Sage/custom storage retain their own contracts.
 | [llm_types/messages.py](llm_types/messages.py#L133) | `LLMOutput` | `content: str, provider: str, backend_name: str, model: str, role: str, reasoning_content: str, tool_calls: List[LLMToolCall], stop_reason: Optional[str], usage: TokenUsage` | `object` | Backend-neutral non-streaming model output. this class will be created by handlers that handle the LLM call. |
 | [llm_types/messages.py](llm_types/messages.py#L160) | `LLMContext` | `role: str, timeline: int, content: str, content_reasoning: str, tool_calls: List[ToolInfo], tags: List[str], usage: Dict[str, int], model_duration_ms: Optional[int], round_duration_ms: Optional[int], created_at: Optional[float], images: list[ImageReference]` | `object` | A single message in the conversation timeline. |
 | [llm_types/messages.py](llm_types/messages.py#L180) | `LLMContextCompacted` | `abstract_msg: str, source_timeline: List[int], source_uuid: List[str], tags: List[str]` | `object` | Summarised representation of one or more LLMContext entries. |
-| [llm_types/request.py](llm_types/request.py#L12) | `RemoteRequestSnapshot` | `model: str, messages: list[JsonObject], temperature: float, max_tokens: int, stream: bool, tools: list[JsonObject], thinking_mode: str, reasoning_effort: str` | `object` | Credential-free schema for one dispatch-ready remote model request. |
-| [llm_types/request.py](llm_types/request.py#L60) | `LLMBackendConfig` | `name: str, provider: str, model: str, api_key: str, api_url: Optional[str], timeout: float, max_retries: int, compatibility_profile: Optional[str], extra: JsonObject` | `object` | Configuration for one routable LLM backend. |
+| [llm_types/request.py](llm_types/request.py#L12) | `RemoteRequestSnapshot` | `model: str, messages: list[JsonObject], temperature: float, max_tokens: int, stream: bool, tools: list[JsonObject], thinking_mode: str, reasoning_effort: str, provider: str, backend_name: str` | `object` | Credential-free schema for one dispatch-ready remote model request. |
+| [llm_types/request.py](llm_types/request.py#L62) | `LLMBackendConfig` | `name: str, provider: str, model: str, api_key: str, api_url: Optional[str], timeout: float, max_retries: int, compatibility_profile: Optional[str], extra: JsonObject` | `object` | Configuration for one routable LLM backend. |
 | [llm_types/tools.py](llm_types/tools.py#L15) | `ToolParameter` | `name: str, type: str, description: str, required: bool, enum: Optional[List[str]], default: JsonValue` | `object` | A single parameter in a tool's JSON Schema. |
 | [llm_types/tools.py](llm_types/tools.py#L27) | `ToolSchema` | `type: str, properties: List[ToolParameter], raw_schema: Optional[JsonObject]` | `object` | Structured JSON Schema for tool parameters and external tool protocols. |
 | [llm_types/tools.py](llm_types/tools.py#L74) | `Tool` | `name: str, description: str, schemas: ToolSchema, handler: ToolCallable` | `object` | A single tool that an Agent can call. |

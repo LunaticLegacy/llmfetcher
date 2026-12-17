@@ -77,27 +77,27 @@ automatic old-format conversion is implied.
 | [handler.py](handler.py#L213) | `ContextHandlerLinear.drain_usage_records` | `None` | `list[UsageRecord]` | Return completed internal-call usage records exactly once. |
 | [handler.py](handler.py#L218) | `ContextHandlerLinear.set_compaction_event_hook` | `hook: Optional[Callable[[str, str, dict], None]]` | `None` | Attach or detach the compaction lifecycle event observer. |
 | [handler.py](handler.py#L233) | `ContextHandlerLinear._emit_compaction_event` | `event_type: str, message: str, data: Dict[str, Any]` | `None` | Notify the attached observer, isolating any observer failure. |
-| [handler.py](handler.py#L258) | `ContextHandlerLinear.add_user_message` | `message: 'str \| UserMessage'` | `None` | Append an User input to conversation history. |
-| [handler.py](handler.py#L285) | `ContextHandlerLinear.add_assistant_message` | `turn: AssistantTurnInput, tool_results: Sequence[ToolResultInput], controller: ExecutionController \| None` | `None` | Append one durable assistant turn to the conversation history. |
-| [handler.py](handler.py#L365) | `ContextHandlerLinear.resolve_tool_result` | `result_id: ToolResultId` | `ToolResultRecord` | Return the stored result a durable tool call references. |
-| [handler.py](handler.py#L384) | `ContextHandlerLinear.compact` | `controller: ExecutionController \| None, keep_recent: int \| None` | `bool` | Compress the conversation history into a single abstract. |
-| [handler.py](handler.py#L643) | `ContextHandlerLinear.get_prev_messages` | `None` | `List[ContextItem]` | Return the stored conversation history. |
-| [handler.py](handler.py#L651) | `ContextHandlerLinear.build_messages` | `system_prompt: str \| None` | `List[RequestMessage]` | Build context messages for an LLM request. |
-| [handler.py](handler.py#L672) | `ContextHandlerLinear.block_source_catalog` | `None` | `tuple[ContextBlockSource, ...]` | Declare the transcript slots even when a slot has no item. |
-| [handler.py](handler.py#L689) | `ContextHandlerLinear.build_blocks` | `snapshot: ContextSnapshot` | `list[ContextBlock]` | Project the linear transcript into Composer ordering slots. |
-| [handler.py](handler.py#L751) | `ContextHandlerLinear._estimate_context_size` | `None` | `int` | Estimate the serialized size of this handler's next request. |
-| [handler.py](handler.py#L763) | `ContextHandlerLinear.compaction_request_preview` | `None` | `CompactionRequestPreview` | Build the exact compaction request parameters without sending them. |
-| [handler.py](handler.py#L778) | `ContextHandlerLinear._build_compaction_input` | `None` | `str` | Render the bounded transcript one summary request would carry. |
-| [handler.py](handler.py#L789) | `ContextHandlerLinear.save` | `path: str \| Path, checkpoint_generation: str \| None, graph_checkpoint: str \| None` | `bool` | Persist metadata plus only newly-created transcript rows. |
-| [handler.py](handler.py#L816) | `ContextHandlerLinear._save_locked` | `target: Path, checkpoint_generation: str \| None, graph_checkpoint: str \| None` | `bool` | Implement `ContextHandlerLinear._save_locked`. |
-| [handler.py](handler.py#L875) | `ContextHandlerLinear.load` | `path: Optional[str \| Path]` | `bool` | Deserialize conversation history from a JSON file. |
-| [handler.py](handler.py#L993) | `ContextHandlerLinear.bind_checkpoint` | `path: Any, checkpoint_writer: Any` | `Any` | Bind persistence before automatic compaction can run on the first turn. |
-| [handler.py](handler.py#L998) | `ContextHandlerLinear._write_boundary` | `None` | `Any` | Implement `ContextHandlerLinear._write_boundary`. |
-| [handler.py](handler.py#L1004) | `ContextHandlerLinear._load_durable` | `target: Any, pointer: Any` | `Any` | Implement `ContextHandlerLinear._load_durable`. |
-| [handler.py](handler.py#L1023) | `ContextHandlerLinear._save_durable` | `target: Any, checkpoint_generation: Any, graph_checkpoint: Any, replace_active: Any` | `Any` | Implement `ContextHandlerLinear._save_durable`. |
-| [handler.py](handler.py#L1069) | `ContextHandlerLinear.activate_edit` | `items: Any, results: Any, summary: Any, metadata: Any` | `Any` | Commit replacement messages, tool results, edited summary and head together. |
-| [handler.py](handler.py#L1083) | `ContextHandlerLinear._save_sqlite_rows` | `database: Path` | `None` | Append changed context rows in one SQLite transaction. |
-| [handler.py](handler.py#L1115) | `ContextHandlerLinear.replace_active_context` | `messages: list[JsonObject], database: Path, context_editing: Dict[str, object] \| None` | `int` | Replace the active transcript and its durable rows atomically. |
+| [handler.py](handler.py#L260) | `ContextHandlerLinear.add_user_message` | `message: 'str \| UserMessage'` | `None` | Append an User input to conversation history. |
+| [handler.py](handler.py#L287) | `ContextHandlerLinear.add_assistant_message` | `turn: AssistantTurnInput, tool_results: Sequence[ToolResultInput], controller: ExecutionController \| None` | `None` | Append one durable assistant turn to the conversation history. |
+| [handler.py](handler.py#L367) | `ContextHandlerLinear.resolve_tool_result` | `result_id: ToolResultId` | `ToolResultRecord` | Return the stored result a durable tool call references. |
+| [handler.py](handler.py#L386) | `ContextHandlerLinear.compact` | `controller: ExecutionController \| None, keep_recent: int \| None` | `bool` | Compress the conversation history into a single abstract. |
+| [handler.py](handler.py#L645) | `ContextHandlerLinear.get_prev_messages` | `None` | `List[ContextItem]` | Return the stored conversation history. |
+| [handler.py](handler.py#L653) | `ContextHandlerLinear.build_messages` | `system_prompt: str \| None` | `List[RequestMessage]` | Build context messages for an LLM request. |
+| [handler.py](handler.py#L674) | `ContextHandlerLinear.block_source_catalog` | `None` | `tuple[ContextBlockSource, ...]` | Declare the transcript slots even when a slot has no item. |
+| [handler.py](handler.py#L691) | `ContextHandlerLinear.build_blocks` | `snapshot: ContextSnapshot` | `list[ContextBlock]` | Project the linear transcript into Composer ordering slots. |
+| [handler.py](handler.py#L753) | `ContextHandlerLinear._estimate_context_size` | `None` | `int` | Estimate the serialized size of this handler's next request. |
+| [handler.py](handler.py#L765) | `ContextHandlerLinear.compaction_request_preview` | `None` | `CompactionRequestPreview` | Build the exact compaction request parameters without sending them. |
+| [handler.py](handler.py#L780) | `ContextHandlerLinear._build_compaction_input` | `None` | `str` | Render the bounded transcript one summary request would carry. |
+| [handler.py](handler.py#L791) | `ContextHandlerLinear.save` | `path: str \| Path, checkpoint_generation: str \| None, graph_checkpoint: str \| None` | `bool` | Persist metadata plus only newly-created transcript rows. |
+| [handler.py](handler.py#L818) | `ContextHandlerLinear._save_locked` | `target: Path, checkpoint_generation: str \| None, graph_checkpoint: str \| None` | `bool` | Implement `ContextHandlerLinear._save_locked`. |
+| [handler.py](handler.py#L877) | `ContextHandlerLinear.load` | `path: Optional[str \| Path]` | `bool` | Deserialize conversation history from a JSON file. |
+| [handler.py](handler.py#L995) | `ContextHandlerLinear.bind_checkpoint` | `path: Any, checkpoint_writer: Any` | `Any` | Bind persistence before automatic compaction can run on the first turn. |
+| [handler.py](handler.py#L1000) | `ContextHandlerLinear._write_boundary` | `None` | `Any` | Implement `ContextHandlerLinear._write_boundary`. |
+| [handler.py](handler.py#L1006) | `ContextHandlerLinear._load_durable` | `target: Any, pointer: Any` | `Any` | Implement `ContextHandlerLinear._load_durable`. |
+| [handler.py](handler.py#L1025) | `ContextHandlerLinear._save_durable` | `target: Any, checkpoint_generation: Any, graph_checkpoint: Any, replace_active: Any` | `Any` | Implement `ContextHandlerLinear._save_durable`. |
+| [handler.py](handler.py#L1071) | `ContextHandlerLinear.activate_edit` | `items: Any, results: Any, summary: Any, metadata: Any` | `Any` | Commit replacement messages, tool results, edited summary and head together. |
+| [handler.py](handler.py#L1085) | `ContextHandlerLinear._save_sqlite_rows` | `database: Path` | `None` | Append changed context rows in one SQLite transaction. |
+| [handler.py](handler.py#L1117) | `ContextHandlerLinear.replace_active_context` | `messages: list[JsonObject], database: Path, context_editing: Dict[str, object] \| None` | `int` | Replace the active transcript and its durable rows atomically. |
 | [paging.py](paging.py#L16) | `read_persisted_context_page` | `path: str \| Path, before_timeline: int \| None, limit: int, include_archive: bool, storage: ContextStorage \| None` | `tuple[list[ContextItem], int \| None, int]` | Read one reverse-timeline page without loading the full checkpoint. |
 | [paging.py](paging.py#L63) | `read_persisted_archive_page` | `path: str \| Path, before_timeline: int \| None, limit: int, storage: ContextStorage \| None` | `tuple[list[ContextItem], int \| None, bool]` | Read one archive-only page without loading the active transcript. |
 
