@@ -1912,7 +1912,7 @@ class ExecutionGraph:
                         self._emit(
                             "graph", agent_name, "agent:failed",
                             str(exc),
-                            data={"error": exc},
+                            data={"error": str(exc)},
                         )
                         outputs[agent_name] = AgentFailure(
                             agent_name=agent_name,
