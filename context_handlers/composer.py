@@ -255,9 +255,13 @@ class ContextComposer:
             for block in provider_blocks or ():
                 if not isinstance(block, ContextBlock) or not block.enabled:
                     continue
+                message = block.message
                 if (
                     (not block.content or not block.content.strip())
-                    and not (block.message is not None and block.message.tool_calls)
+                    and not (
+                        message is not None
+                        and (message.tool_calls or message.images)
+                    )
                 ):
                     continue
                 priority = self.effective_priority(block.source, block.priority)

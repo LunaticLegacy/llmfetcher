@@ -12,6 +12,7 @@ from llmfetcher.llm_types import (
     ToolCallInput,
     ToolResultInput,
 )
+from llmfetcher.multimodal import UserMessage
 
 
 class _Compactor:
@@ -369,6 +370,48 @@ class ContextComposerTests(unittest.TestCase):
             [message.content for message in messages],
             ["system", "answered", "reply", "newest turn"],
         )
+
+    def test_image_only_turn_is_not_filtered(self) -> None:
+        ref = {"attachment_id": "a" * 64, "media_type": "image/png", "detail": "auto"}
+        handler = ContextHandlerLinear(_Compactor())
+        handler.add_user_message(UserMessage("", [ref]))
+        composer = ContextComposer((handler,))
+        messages = composer.compose(snapshot=ContextSnapshot(handler=handler))
+        self.assertEqual([message.images for message in messages], [[ref]])
+        self.assertEqual(
+            [row["source"] for row in composer.describe(snapshot=ContextSnapshot(handler=handler))],
+            ["linear.current_input"],
+        )
+
+    def test_tool_image_only_result_is_not_filtered(self) -> None:
+        ref = {"attachment_id": "b" * 64, "media_type": "image/png", "detail": "high"}
+        handler = ContextHandlerLinear(_Compactor())
+        handler.add_user_message("inspect")
+        handler.add_assistant_message(
+            AssistantTurnInput(
+                content="",
+                reasoning="",
+                tool_calls=(ToolCallInput(call_id="call_image", name="view_image", arguments={}),),
+                usage=TokenUsage(),
+                model_duration_ms=None,
+                round_duration_ms=None,
+                created_at=None,
+            ),
+            (ToolResultInput(
+                call_id="call_image",
+                tool_name="view_image",
+                output="",
+                images=(ref,),
+                ok=True,
+                duration_ms=1,
+                created_at=None,
+            ),),
+        )
+        composer = ContextComposer((handler,))
+        messages = composer.compose(snapshot=ContextSnapshot(handler=handler))
+        tool_message = next(message for message in messages if message.role == "tool")
+        self.assertEqual(tool_message.content, "")
+        self.assertEqual(tool_message.images, [ref])
 
     def test_compacted_window_still_declares_current_input(self) -> None:
         handler = ContextHandlerLinear(_Compactor())
