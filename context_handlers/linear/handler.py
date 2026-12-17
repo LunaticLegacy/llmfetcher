@@ -249,7 +249,9 @@ class ContextHandlerLinear(ContextHandler):
             return
         try:
             hook(event_type, message, data)
-        except Exception:
+        except Exception as error:
+            from ...events import TracePersistenceError
+            if isinstance(error, TracePersistenceError): raise
             # A broken observer must not conceal or corrupt the compaction.
             pass
 
@@ -479,7 +481,7 @@ class ContextHandlerLinear(ContextHandler):
                 raise
             finally:self._starting_compaction=None
             logical='attempt_observer' not in inspect.signature(self.llm_handler.fetch_stream).parameters
-            observer=CompactionAttemptObserver(self._durable,compaction_id,logical=logical)
+            observer=CompactionAttemptObserver(self._durable,compaction_id,logical=logical,event_hook=self._emit_compaction_event)
             if not logical:observer_options['attempt_observer']=observer
 
         context_size = self._estimate_context_size()

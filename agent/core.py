@@ -42,6 +42,24 @@ from .control import AgentRunControl, _supports_force_control
 from .errors import AgentRunLimitReached, AgentRunStopped, ContextLoadError, ContextSaveError
 from .models import AgentRunOutcome, AgentRunTermination, RequestContent, RequestContentMessage, RequestIndex
 
+def _trace_invocation(method):
+    from functools import wraps
+    @wraps(method)
+    def observed(self, *args, **kwargs):
+        previous=getattr(self,'_trace_identity',None)
+        try:
+            return method(self,*args,**kwargs)
+        except BaseException as error:
+            if getattr(self,'_trace_identity',None) is not previous:
+                stopped=isinstance(error,(AgentRunStopped,LLMRequestCancelled))
+                self._emit('agent', self._agent_name_in_graph,
+                           'agent:stopped' if stopped else 'agent:failed',
+                           'Agent invocation stopped' if stopped else 'Agent invocation failed',
+                           data={'error':{'type':type(error).__name__,'message':str(error)}})
+            raise
+    return observed
+
+
 class Agent:
     def __init__(
         self,
@@ -376,18 +394,22 @@ class Agent:
         Returns:
             None.
         """
+        payload = dict(data) if isinstance(data, dict) else data
+        if isinstance(payload, dict):
+            payload = {**getattr(self, '_trace_identity', {}), **payload}
         event = ExecutionEvent(
             source=source,
             agent_name=agent_name,
             event_type=event_type,
             message=message,
-            data=data,
+            data=payload,
         )
         for hook in self.hooks:
             try:
                 hook(event)
-            except Exception:
-                pass
+            except Exception as error:
+                from ..events import TracePersistenceError
+                if isinstance(error, TracePersistenceError): raise
 
 
     def _compaction_event_hook(
@@ -405,6 +427,11 @@ class Agent:
         compaction. ``_agent_name_in_graph`` is read at call time so the
         ExecutionGraph-assigned node name is always used.
         """
+        if data.get('trace_kind')=='internal':
+            data={**data,'parent_trace_call_id':getattr(self,'_trace_identity',{}).get('trace_call_id')}
+        if event_type == 'agent:internal_response':
+            if not hasattr(self,'_trace_internal_results'):self._trace_internal_results=[]
+            self._trace_internal_results.append({key:data[key] for key in ('trace_call_id','trace_attempt_id','trace_kind','purpose','compaction_id') if key in data})
         self._emit(
             "context",
             self._agent_name_in_graph,
@@ -515,6 +542,21 @@ class Agent:
             omitted_messages=max(0, len(messages) - len(kept)),
         )
 
+    def _trace_request(self, name, round_idx, request):
+        if self._trace_identity.get('trace_attempt_id'):
+            self._emit('agent', name, 'agent:model_failed', 'Previous dispatch did not complete',
+                       data={'round': round_idx, 'error': 'retry or backend fallback'})
+        self._trace_identity['trace_attempt_id'] = uuid.uuid4().hex
+        self._emit('agent', name, 'agent:remote_request', 'Remote request prepared',
+                   data={'round': round_idx, 'request': asdict(self._request_index(request, round_idx)),
+                         'request_snapshot': request.to_dict(),
+                         'trace_backend': {'name': request.backend_name or self.llm_fetcher.default_backend_config.name,
+                                           'provider': request.provider or self.llm_fetcher.default_backend_config.provider,
+                                           'model': request.model}})
+
+    def _trace_tool(self, key):
+        return self._trace_tools.setdefault(key, uuid.uuid4().hex)
+
     def _drain_internal_usage(self, name: str) -> None:
         """Publish and aggregate each hidden LLM call once, if supported."""
         for record in self.context_handler.drain_usage_records():
@@ -522,10 +564,13 @@ class Agent:
                 continue
             add_usage(self.usage, record.usage)
             add_usage(self.lifetime_usage, record.usage)
+            identities = (self._trace_internal_results.pop(0) if record.kind == 'compaction' and getattr(self,'_trace_internal_results',[]) else {
+                'trace_call_id':uuid.uuid4().hex,'trace_attempt_id':uuid.uuid4().hex,
+                'trace_kind':'internal','purpose':record.kind})
             self._emit(
                 "agent", name, "agent:internal_usage",
                 f"Internal {record.kind} LLM call",
-                data={"kind": record.kind, "usage": self._usage_data(record.usage)},
+                data={**identities, "kind": record.kind, "usage": self._usage_data(record.usage)},
             )
 
     # -- tool registration ----------------------------------------------
@@ -728,7 +773,7 @@ class Agent:
                 tool_stream_index += 1
                 self._emit(
                     "agent", name, "agent:tool_call_started", "Streaming tool call",
-                    data={"round": round_idx, "call_id": tool_stream_call_id},
+                    data={"round": round_idx, "call_id": tool_stream_call_id, "trace_tool_id": self._trace_tool(tool_stream_call_id)},
                 )
                 continue
             if chunk == "\n</tool_call>\n":
@@ -745,12 +790,15 @@ class Agent:
                         call_id=str(payload["call_id"]) if payload.get("call_id") else None,
                     )
                     calls.append(call)
+                    trace_tool_id = self._trace_tool(tool_stream_call_id)
+                    if call.call_id: self._trace_tools[call.call_id] = trace_tool_id
                     self._emit(
                         "agent", name, "agent:tool_call_ready", "Tool call arguments ready",
                         data={
                             "round": round_idx,
                             "call_id": call.call_id or tool_stream_call_id,
                             "stream_call_id": tool_stream_call_id,
+                            "trace_tool_id": trace_tool_id,
                             "name": call.name,
                             "args": call.arguments,
                             "arguments": call.arguments,
@@ -767,6 +815,7 @@ class Agent:
                         "channel": "tool_arguments",
                         "call_id": tool_stream_call_id,
                         "delta": chunk,
+                        "trace_tool_id": self._trace_tool(tool_stream_call_id),
                     },
                 )
                 continue
@@ -789,6 +838,7 @@ class Agent:
 
     # -- run ------------------------------------------------------------
 
+    @_trace_invocation
     def run(
         self,
         message: str,
@@ -859,6 +909,9 @@ class Agent:
         self.last_outcome = None
         name = self._agent_name_in_graph
 
+        self._trace_identity = {'invocation_id': uuid.uuid4().hex}
+        self._trace_tools = {}
+        self._trace_internal_results = []
         backend: LLMBackendConfig = self.llm_fetcher.default_backend_config
         self._emit(
             "agent",
@@ -920,6 +973,9 @@ class Agent:
             self._compact_for_image_budget(control=control)
             self._drain_internal_usage(name)
 
+            self._trace_identity = {'invocation_id': self._trace_identity['invocation_id'],
+                                    'trace_call_id': uuid.uuid4().hex}
+            self._trace_tools = {}
             round_started_at = time.perf_counter()
             message_input: str = ""
             if round_idx == 0:
@@ -967,18 +1023,7 @@ class Agent:
                     thinking_mode=resolved_thinking_mode,
                     reasoning_effort=resolved_reasoning_effort,
                     tools=self.tool_handler.get_all_tools(),
-                    on_request=lambda request: self._emit(
-                        "agent", name, "agent:remote_request",
-                        f"Remote request prepared for round {round_idx}",
-                        data={
-                            "round": round_idx,
-                            "request": asdict(self._request_index(request, round_idx)),
-                            # Sibling of ``request``: events() reads only
-                            # ``request``, so this never reaches the trace and a
-                            # legacy ``request.messages`` body stays ignored.
-                            "request_content": asdict(self._request_content(request, round_idx)),
-                        },
-                    ),
+                    on_request=lambda request: self._trace_request(name, round_idx, request),
                     on_retry=lambda retry_index: self._emit(
                         "agent", name, "agent:retry",
                         f"Retrying LLM request for round {round_idx} "
@@ -1000,10 +1045,29 @@ class Agent:
                 )
                 model_duration_ms = round((time.perf_counter() - model_started_at) * 1000)
             except (AgentRunStopped, LLMRequestCancelled) as exc:
+                self._emit('agent', name, 'agent:model_failed', 'Model dispatch cancelled',
+                           data={'round':round_idx,'cancelled':True,'error':{'type':type(exc).__name__,'message':str(exc)}})
                 self._set_outcome(AgentRunTermination.USER_STOPPED, round_idx)
                 if isinstance(exc, AgentRunStopped):
                     raise
                 raise AgentRunStopped(str(exc)) from exc
+            except Exception as exc:
+                self._emit('agent', name, 'agent:model_failed', 'Model dispatch failed',
+                           data={'round': round_idx, 'error': {'type': type(exc).__name__, 'message': str(exc)}})
+                raise
+
+            if not self._trace_identity.get('trace_attempt_id'):
+                self._trace_identity['trace_attempt_id'] = uuid.uuid4().hex
+            trace_calls = []
+            for index, tool_call in enumerate(result.tool_calls):
+                key = tool_call.call_id or f'stream_{round_idx}_{index}'
+                trace_calls.append({'trace_tool_id': self._trace_tool(key), 'call_id': tool_call.call_id,
+                                    'name': tool_call.name, 'args': tool_call.arguments})
+            self._emit('agent', name, 'agent:model_response', 'Model dispatch completed', data={
+                'round': round_idx, 'assistant_content': result.content,
+                'reasoning_content': result.reasoning_content or '',
+                'tool_calls': trace_calls, 'usage': self._usage_data(result.usage),
+                'duration_ms': model_duration_ms, 'trace_backend':{'provider':result.provider,'name':result.backend_name,'model':result.model}})
 
             # Accumulate token usage across rounds and across the Agent's
             # lifetime; the lifetime total is never reset at the start of a
@@ -1039,6 +1103,7 @@ class Agent:
                     {
                         "call_id": tool_call.call_id or f"call_{index}",
                         "stream_call_id": f"stream_{round_idx}_{index}",
+                        "trace_tool_id": self._trace_tool(tool_call.call_id or f"stream_{round_idx}_{index}"),
                         "name": tool_call.name,
                         "args": tool_call.arguments,
                     }
@@ -1066,6 +1131,7 @@ class Agent:
                             "call_id": call["call_id"],
                             "stream_call_id": call.get("stream_call_id"),
                             "name": call["name"],
+                            "trace_tool_id": call["trace_tool_id"],
                             "started_at": time.time(),
                         },
                     )
@@ -1104,7 +1170,7 @@ class Agent:
                         **call,
                         "ok": result_ok,
                         "result": ({'text': raw_result.text, 'images': raw_result.images}
-                                   if isinstance(raw_result, ImageToolResult) else raw_result),
+                                   if isinstance(raw_result, ImageToolResult) else {'error':{'type':type(raw_result).__name__,'message':str(raw_result)}} if isinstance(raw_result,Exception) else raw_result),
                         "duration_ms": execution.duration_ms,
                     })
                 self._emit(

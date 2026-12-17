@@ -611,8 +611,10 @@ class ExecutionGraph:
         for hook in hooks:
             try:
                 hook(event)
-            except Exception:
-                pass  # hook must not crash the swarm
+            except Exception as error:
+                from ...events import TracePersistenceError
+                if isinstance(error, TracePersistenceError): raise
+                pass  # optional hooks remain isolated
 
     def _record_node_state(
         self,

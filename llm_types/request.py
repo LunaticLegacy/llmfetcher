@@ -35,6 +35,8 @@ class RemoteRequestSnapshot:
     tools: list[JsonObject] = field(default_factory=list)
     thinking_mode: str = "auto"
     reasoning_effort: str = "auto"
+    provider: str = ""
+    backend_name: str = ""
 
     def to_dict(self) -> JsonObject:
         """Return the JSON-safe event payload used by application hosts.

@@ -639,6 +639,8 @@ class LLMFetcher:
                             call.name = tool_name_map[1].get(call.name, call.name)
                         return result
                     except Exception as exc:
+                        from .events import TracePersistenceError
+                        if isinstance(exc, TracePersistenceError): raise
                         self._raise_if_force_stopped(controller)
                         error = self._normalize_exception(backend, exc)
                         if isinstance(error, LLMTimeoutError):
@@ -798,7 +800,8 @@ class LLMFetcher:
                             except Exception as error:raise RequestObservationError('cannot persist request result') from error
                         return
                     except BaseException as exc:
-                        if isinstance(exc,RequestObservationError):raise
+                        from .events import TracePersistenceError
+                        if isinstance(exc,(RequestObservationError,TracePersistenceError)):raise
                         if attempt_observer is not None and observed:
                             try:attempt_observer.failed(exc,"".join(attempt_chunks))
                             except Exception as error:raise RequestObservationError('cannot persist request failure') from error
@@ -875,6 +878,7 @@ class LLMFetcher:
         if len(images) > MAX_REQUEST_IMAGES:
             raise ValueError('Image request exceeds 20 images; compact or start a new conversation')
         snapshot = RemoteRequestSnapshot(
+            provider=backend.provider, backend_name=backend.name,
             model=backend.model,
             messages=list(messages),
             temperature=temperature,

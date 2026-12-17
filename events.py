@@ -39,3 +39,7 @@ Hooks are called synchronously; a single failing hook does **not** crash
 the execution — exceptions are caught and logged.  Hooks that do I/O (e.g.
 WebSocket push) are responsible for their own thread safety.
 """
+
+
+class TracePersistenceError(RuntimeError):
+    """Required trace persistence failed; execution must not continue silently."""
