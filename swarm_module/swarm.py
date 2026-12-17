@@ -287,6 +287,7 @@ class AgentSwarm:
         plan_task_id: str = "",
         dispatched_by: str | None = None,
         created_by: str | None = None,
+        requested_by: str | None = None,
     ) -> TaskAssignment:
         """Reactivate one terminal dispatched worker with a new task record.
 
@@ -298,6 +299,8 @@ class AgentSwarm:
             expected_artifacts: Optional expected detailed outputs.
             task_id: Optional new task identity.
             plan_task_id: Optional external leaf-plan ID for the new work.
+            requested_by: Optional caller identity used to enforce task
+                ownership.
 
         Returns:
             Fresh queued TaskBus assignment; prior assignments remain visible.
@@ -311,6 +314,7 @@ class AgentSwarm:
             task_id=task_id,
             plan_task_id=plan_task_id,
             dispatched_by=dispatched_by, created_by=created_by,
+            requested_by=requested_by,
         )
 
     def report_task(
@@ -358,17 +362,22 @@ class AgentSwarm:
         self,
         task_ids: Iterable[str],
         timeout_seconds: float,
+        *,
+        requested_by: str | None = None,
     ) -> list[TaskReport]:
         """Wait for reports from explicitly dispatched subagent tasks.
 
         Args:
             task_ids: Task identifiers expected by a coordinator.
             timeout_seconds: Maximum wait duration in seconds.
+            requested_by: Optional caller identity used to enforce task scope.
 
         Returns:
             Available reports in requested task order.
         """
-        return self._graph.wait_for_reports(task_ids, timeout_seconds)
+        return self._graph.wait_for_reports(
+            task_ids, timeout_seconds, requested_by=requested_by
+        )
 
     def dynamic_remove_agent(self, agent_name: str) -> str:
         """Dynamically remove an agent and its edges during execution."""

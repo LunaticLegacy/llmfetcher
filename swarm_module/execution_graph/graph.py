@@ -1151,6 +1151,7 @@ class ExecutionGraph:
         plan_task_id: str = "",
         dispatched_by: str | None = None,
         created_by: str | None = None,
+        requested_by: str | None = None,
     ) -> TaskAssignment:
         """Assign a fresh task to an existing terminal dispatched worker.
 
@@ -1163,13 +1164,16 @@ class ExecutionGraph:
             task_id: Optional new task identity; generated when empty.
             plan_task_id: Optional external leaf-plan identifier for the new
                 assignment. Earlier assignment bindings remain immutable.
+            requested_by: Optional caller identity. When supplied, only the
+                dispatcher of the worker's current task may revive it.
 
         Returns:
             Newly queued assignment. Earlier task records remain immutable.
 
         Raises:
             ValueError: If the worker is unknown, was not dispatched through
-                TaskBus, or its current assignment is not terminal.
+                TaskBus, its current assignment is not terminal, or the caller
+                does not own that assignment.
 
         Side Effects:
             Retains the Agent instance and topology, advances only its current
@@ -1183,6 +1187,12 @@ class ExecutionGraph:
             previous_task_id = self._task_by_agent.get(agent_name)
             if agent is None or not previous_task_id:
                 raise ValueError(f"Agent {agent_name!r} is not a dispatched worker")
+            if requested_by is not None:
+                previous_assignment = self.task_bus.get_assignment(previous_task_id)
+                if previous_assignment.dispatched_by != requested_by:
+                    raise ValueError(
+                        f"Agent {agent_name!r} is not owned by {requested_by!r}"
+                    )
             previous_state = self.task_bus.task_states().get(previous_task_id)
             if previous_state not in terminal_states:
                 raise ValueError(
@@ -1286,6 +1296,8 @@ class ExecutionGraph:
         self,
         task_ids: Iterable[str],
         timeout_seconds: float,
+        *,
+        requested_by: str | None = None,
     ) -> list[TaskReport]:
         """Block until requested structured reports arrive or time expires.
 
@@ -1295,8 +1307,23 @@ class ExecutionGraph:
 
         Returns:
             Available reports in requested task order.
+
+        Raises:
+            ValueError: If a requested task is unknown or outside the caller's
+                task scope.
         """
-        return self.task_bus.wait_for_reports(task_ids, timeout_seconds)
+        ids = tuple(dict.fromkeys(str(task_id) for task_id in task_ids if str(task_id)))
+        if requested_by is not None:
+            for task_id in ids:
+                try:
+                    assignment = self.task_bus.get_assignment(task_id)
+                except KeyError as exc:
+                    raise ValueError(f"Unknown task {task_id!r}") from exc
+                if requested_by not in {assignment.dispatched_by, assignment.reply_to}:
+                    raise ValueError(
+                        f"Task {task_id!r} is not accessible to {requested_by!r}"
+                    )
+        return self.task_bus.wait_for_reports(ids, timeout_seconds)
 
     def dynamic_add_agent(
         self,

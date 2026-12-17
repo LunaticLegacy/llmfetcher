@@ -579,6 +579,7 @@ def create_swarm_tools(
                 expected_artifacts=list(specification.expected_artifacts),
                 plan_task_id=specification.plan_task_id,
                 dispatched_by=coordinator_name,
+                requested_by=coordinator_name,
             )
         except (KeyError, ValueError) as exc:
             return f"Error: {exc}"
@@ -612,7 +613,9 @@ def create_swarm_tools(
         except ValueError as exc:
             return f"Error: {exc}"
         timeout_seconds = max(1.0, min(timeout_seconds, 900.0))
-        reports = swarm.wait_for_reports(task_ids, timeout_seconds)
+        reports = swarm.wait_for_reports(
+            task_ids, timeout_seconds, requested_by=coordinator_name
+        )
         return json.dumps(
             {"requested_task_ids": task_ids, "reports": [report.as_dict() for report in reports]},
             ensure_ascii=False,
