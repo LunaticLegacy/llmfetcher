@@ -73,3 +73,11 @@ class AnthropicUsageTests(unittest.TestCase):
         result=handler.normalize_usage({'prompt_tokens':1000,'completion_tokens':20,'total_tokens':1020,
             'prompt_tokens_details':{'cached_tokens':900}})
         self.assertEqual((result.input_tokens,result.total_tokens,result.cached_tokens),(1000,1020,900))
+
+    def test_whitespace_only_tool_argument_fragments_are_preserved(self):
+        chunks=[{'type':'content_block_start','index':0,'content_block':{'type':'tool_use','id':'t1','name':'file_write','input':{}}},
+                {'type':'content_block_delta','index':0,'delta':{'type':'input_json_delta','partial_json':'{"content": "abc'}},
+                {'type':'content_block_delta','index':0,'delta':{'type':'input_json_delta','partial_json':' '}},
+                {'type':'content_block_delta','index':0,'delta':{'type':'input_json_delta','partial_json':'\u4e2d\u6587"}'}}]
+        out=''.join(self.handler.iter_stream_text(chunks,output_reasoning=False))
+        self.assertIn('abc \u4e2d\u6587',out)

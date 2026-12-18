@@ -15,7 +15,8 @@ Angelus superproject.
 [test_anthropic_usage.py](test_anthropic_usage.py) covers full-input accounting,
 read-only cache hits, cache-creation TTL details, DeepSeek Messages, dict/Mapping,
 SDK model_dump and attribute objects, missing/null fields, stream snapshot parity,
-non-streamed completion integration, and unchanged OpenAI input semantics.
+non-streamed completion integration, whitespace-only tool-argument fragment
+preservation, and unchanged OpenAI input semantics.
 
 Context-save diagnostics now inject failures at DurableContextStore.save_context,
 the new SQLite commit boundary, and still require Agent ContextSaveError to chain
@@ -38,6 +39,7 @@ storage history and mounted API/host behavior using temporary data only.
 | [test_anthropic_usage.py](test_anthropic_usage.py#L54) | `AnthropicUsageTests.test_anthropic_fields_win_over_generic_cached_and_total_aliases` | `None` | `Any` | Implement `AnthropicUsageTests.test_anthropic_fields_win_over_generic_cached_and_total_aliases`. |
 | [test_anthropic_usage.py](test_anthropic_usage.py#L60) | `AnthropicUsageTests.test_streamed_snapshots_match_nonstreamed_usage` | `None` | `Any` | Implement `AnthropicUsageTests.test_streamed_snapshots_match_nonstreamed_usage`. |
 | [test_anthropic_usage.py](test_anthropic_usage.py#L71) | `AnthropicUsageTests.test_openai_input_already_includes_cached_tokens` | `None` | `Any` | Implement `AnthropicUsageTests.test_openai_input_already_includes_cached_tokens`. |
+| [test_anthropic_usage.py](test_anthropic_usage.py#L77) | `AnthropicUsageTests.test_whitespace_only_tool_argument_fragments_are_preserved` | `None` | `Any` | Implement `AnthropicUsageTests.test_whitespace_only_tool_argument_fragments_are_preserved`. |
 | [test_codex_app_server_handler.py](test_codex_app_server_handler.py#L19) | `FakeSocket.send` | `value: Any` | `Any` | Implement `FakeSocket.send`. |
 | [test_codex_app_server_handler.py](test_codex_app_server_handler.py#L23) | `FakeSocket.recv` | `timeout: Any` | `Any` | Implement `FakeSocket.recv`. |
 | [test_codex_app_server_handler.py](test_codex_app_server_handler.py#L29) | `FakeSocket.close` | `None` | `Any` | Implement `FakeSocket.close`. |

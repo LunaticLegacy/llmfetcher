@@ -281,7 +281,7 @@ class AnthropicHandler(LLMBackendHandler):
                 merged = dict(existing_dict) if isinstance(existing_dict, dict) else {}
                 merged.update(input_payload)
                 entry["input_dict"] = merged
-            elif isinstance(input_payload, str) and input_payload.strip():
+            elif isinstance(input_payload, str) and input_payload != "":
                 fragments = entry.setdefault("input_fragments", [])
                 if isinstance(fragments, list):
                     fragments.append(input_payload)
