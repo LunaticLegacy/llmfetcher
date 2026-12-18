@@ -7,6 +7,7 @@ import json
 import inspect
 from typing import Iterable, Mapping, Optional, Sequence
 
+from ..context_handlers.placement import RESUME_PROMPT
 from ..llm_types import LLMOutput, LLMToolCall, TokenUsage
 from ._tool_schemas import to_anthropic_tool_schemas
 from .base import _UsageLike, JSONValue, LLMBackendConfig, LLMBackendHandler, ToolDefinition, ToolSchemaDict
@@ -29,7 +30,7 @@ class AnthropicHandler(LLMBackendHandler):
 
     def convert_messages(self, messages: list[dict[str, str]]) -> tuple[list[dict[str, JSONValue]], Optional[str]]:
         anthropic_messages: list[dict[str, JSONValue]] = []
-        system_message: Optional[str] = None
+        system_parts: list[str] = []
         pending_tool_results: list[dict[str, JSONValue]] = []
         resolver = bounded_resolver(getattr(self.fetcher, 'image_resolver', None))
 
@@ -48,7 +49,8 @@ class AnthropicHandler(LLMBackendHandler):
                 content = ([{'type': 'text', 'text': content}] if content else []) + images
             if role == "system":
                 flush_tool_results()
-                system_message = content
+                if content:
+                    system_parts.append(content)
                 continue
             if role == "tool":
                 tool_call_id = msg.get("tool_call_id", "")
@@ -71,6 +73,13 @@ class AnthropicHandler(LLMBackendHandler):
                 anthropic_messages.append({"role": role, "content": content})
 
         flush_tool_results()
+        # Anthropic requires the first conversation turn to be a user message.
+        # Compaction can retain an assistant-only tail after archiving the last
+        # user turn, so anchor continuation requests with the same derived
+        # user turn the linear handler uses.
+        if anthropic_messages and anthropic_messages[0].get("role") != "user":
+            anthropic_messages.insert(0, {"role": "user", "content": RESUME_PROMPT})
+        system_message = "\n\n".join(system_parts) if system_parts else None
         return anthropic_messages, system_message
 
     def prepare_tools(
