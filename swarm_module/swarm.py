@@ -538,6 +538,19 @@ class AgentSwarm:
                 }
         return result
 
+    def invoke_agent(self, agent_name: str, message: Any) -> bool:
+        """Queue one live user turn for a concrete registered Agent.
+
+        Args:
+            agent_name: Existing graph Agent identity.
+            message: Fresh user message for that Agent.
+
+        Returns:
+            ``True`` when the active scheduler accepted the turn, ``False``
+            when no scheduler is currently accepting invocations.
+        """
+        return self._graph.invoke_agent(agent_name, message)
+
     def run(
         self,
         message: str,

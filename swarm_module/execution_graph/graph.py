@@ -214,6 +214,11 @@ class ExecutionGraph:
         self._identities: dict[str, AgentIdentity] = {}
         self.execution_id: str | None = None
         self._dynamic_ready: SimpleQueue[str] = SimpleQueue()
+        # Fresh user turns injected into a live scheduler, keyed by Agent.
+        # Entries stay here until the scheduler submits that Agent again.
+        self._user_turns: dict[str, deque[Any]] = {}
+        # True only while a scheduler loop can consume injected user turns.
+        self._scheduler_active = False
 
         # Topology mutations are short and independent from Agent execution.
         self._topology_lock = threading.RLock()
@@ -585,6 +590,9 @@ class ExecutionGraph:
             None.
         """
         self._shutdown_requested.set()
+        with self._topology_lock:
+            self._scheduler_active = False
+            self._user_turns.clear()
 
     def _emit(
         self,
@@ -643,7 +651,7 @@ class ExecutionGraph:
         if not agent_name:
             return
         state = ""
-        if event_type == "task:dispatched":
+        if event_type in {"task:dispatched", "agent:queued"}:
             state = "queued"
         elif event_type in {"agent:completed", "agent:complete"}:
             state = "completed"
@@ -1571,7 +1579,118 @@ class ExecutionGraph:
     # Execution
     # ------------------------------------------------------------------
 
+    def invoke_agent(self, agent_name: str, message: Any) -> bool:
+        """Queue one fresh user turn for a concrete Agent in the active run.
+
+        The turn is scheduled by the same concurrency-limited scheduler as the
+        current turn.  It receives only ``message`` as its input and does not
+        activate graph successors, matching a browser-targeted turn.
+
+        Args:
+            agent_name: Registered Agent identity to invoke.
+            message: User message (or ``UserMessage``) for the new turn.
+
+        Returns:
+            ``True`` when the turn was accepted into the live scheduler,
+            ``False`` when no scheduler is accepting turns.
+
+        Raises:
+            KeyError: If the identity is unknown or is not an executable Agent.
+        """
+        with self._topology_lock:
+            if not self._scheduler_active:
+                return False
+            if agent_name not in self.agent_dict or agent_name in self._routing_nodes:
+                raise KeyError(agent_name)
+            self._user_turns.setdefault(agent_name, deque()).append(message)
+            current = self._node_states.get(agent_name)
+            queue_event = current is None or current.state not in {"queued", "running"}
+        if queue_event:
+            self._emit(
+                "graph", agent_name, "agent:queued",
+                "用户消息已排队等待调度", data={"source": "user_invoke"},
+            )
+        return True
+
+    def _has_pending_user_turns(self) -> bool:
+        """Return whether any injected user turn is still waiting to be run."""
+        with self._topology_lock:
+            return any(self._user_turns.values())
+
+    def _enqueue_user_turns(
+        self,
+        ready: deque[str],
+        running_names: set[str],
+    ) -> None:
+        """Move eligible injected user turns into the local ready queue.
+
+        Args:
+            ready: Scheduler-owned FIFO queue of ready Agent identities.
+            running_names: Agents that already own a running future.
+        """
+        with self._topology_lock:
+            queued = set(ready)
+            for agent_name in list(self._user_turns):
+                pending = self._user_turns.get(agent_name)
+                if not pending:
+                    self._user_turns.pop(agent_name, None)
+                    continue
+                if agent_name not in self.agent_dict or agent_name in self._routing_nodes:
+                    self._user_turns.pop(agent_name, None)
+                    continue
+                if agent_name in running_names or agent_name in queued:
+                    continue
+                ready.append(agent_name)
+                queued.add(agent_name)
+
+    def _take_user_turn(self, agent_name: str) -> tuple[bool, Any]:
+        """Pop the next injected user turn for one Agent, if present."""
+        with self._topology_lock:
+            pending = self._user_turns.get(agent_name)
+            if not pending:
+                self._user_turns.pop(agent_name, None)
+                return False, None
+            message = pending.popleft()
+            if not pending:
+                self._user_turns.pop(agent_name, None)
+            return True, message
+
     def run(
+        self,
+        message: str,
+        max_rounds: int | None = None,
+        control: AgentRunControl | None = None,
+        target_agent: str | None = None,
+        entry_agent: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute the graph with live user-triggered Agent invocation enabled.
+
+        Args:
+            message: Initial user input supplied to the scheduler.
+            max_rounds: Maximum rounds passed to every Agent.
+            control: Optional cooperative control registry.
+            target_agent: Concrete Agent to run in isolation.
+            entry_agent: Single initial graph root; mutually exclusive with
+                ``target_agent``.
+
+        Returns:
+            Mapping of executed Agent names to raw outputs.
+        """
+        with self._topology_lock:
+            if not self.agent_dict:
+                return {}
+            self._scheduler_active = True
+        try:
+            return self._run_impl(
+                message, max_rounds=max_rounds, control=control,
+                target_agent=target_agent, entry_agent=entry_agent,
+            )
+        finally:
+            with self._topology_lock:
+                self._scheduler_active = False
+                self._user_turns.clear()
+
+    def _run_impl(
         self,
         message: str,
         max_rounds: int | None = None,
@@ -1674,6 +1793,8 @@ class ExecutionGraph:
         outputs: dict[str, Any] = {}
         running: dict[Future[Any], str] = {}
         running_agents: dict[Future[Any], Agent] = {}
+        running_task_ids: dict[Future[Any], str | None] = {}
+        running_user_turns: dict[Future[Any], bool] = {}
         routed_out: set[str] = set()
 
         def control_for(agent_name: str) -> AgentRunControl | None:
@@ -1708,15 +1829,31 @@ class ExecutionGraph:
         with ThreadPoolExecutor(
             max_workers=self.max_concurrency_agents
         ) as executor:
-            while (
-                (ready or running or not self._dynamic_ready.empty())
-                and not self._shutdown_requested.is_set()
-            ):
+            while not self._shutdown_requested.is_set():
+                if not (
+                    ready
+                    or running
+                    or not self._dynamic_ready.empty()
+                    or self._has_pending_user_turns()
+                ):
+                    # Atomically close user-turn acceptance before leaving the
+                    # loop; an invocation racing with this check either appears
+                    # in _user_turns and keeps the loop alive, or is rejected.
+                    with self._topology_lock:
+                        pending = any(self._user_turns.values())
+                        if not pending:
+                            self._scheduler_active = False
+                    if pending:
+                        continue
+                    break
                 # Dynamic dispatches (``dispatch_task`` / ``revive_agent``)
                 # belong to the turn that created them in every mode: a
                 # browser-targeted turn still owns the workers it revives.
                 # Skipping this drain left them queued forever.
                 self._drain_dynamic_ready(ready, remaining_dependencies)
+                # User-invoked agents enter the same ready queue and therefore
+                # obey the same max_concurrency_agents limit.
+                self._enqueue_user_turns(ready, set(running.values()))
                 # --- submit ready agents up to the concurrency limit ----
                 while (
                     ready
@@ -1729,26 +1866,31 @@ class ExecutionGraph:
                         is_routing_node = agent_name in self._routing_nodes
                         if agent_name not in self.agent_dict:
                             continue
-                        # Only the target Agent itself receives the fresh
-                        # user turn; workers drained from ``_dynamic_ready``
-                        # keep their normal task-assignment path.
-                        turn_agent = (
+                        # A browser-targeted turn and a live user invocation
+                        # both carry a fresh user message. Workers drained from
+                        # ``_dynamic_ready`` keep their task-assignment path.
+                        has_user_turn, user_message = self._take_user_turn(agent_name)
+                        targeted_turn = (
                             target_agent is not None
                             and agent_name == target_agent
                         )
-                        input_message = (
-                            message if turn_agent else self._build_input(
+                        browser_turn = has_user_turn or targeted_turn
+                        if has_user_turn:
+                            input_message = user_message
+                        elif targeted_turn:
+                            input_message = message
+                        else:
+                            input_message = self._build_input(
                                 agent_name=agent_name,
                                 initial_message=message,
                                 outputs=outputs,
                             )
-                        )
                         routing_fn = self._routers.get(agent_name)
                         agent_instance = self.agent_dict.get(agent_name)
                         task_id = self._task_by_agent.get(agent_name)
-                        if turn_agent:
-                            # A browser-targeted turn is a fresh user turn,
-                            # never a replay of an older task assignment.
+                        if browser_turn:
+                            # A fresh user turn never replays an older task
+                            # assignment or reports against it on completion.
                             task_id = None
 
                     # A targeted stop closes queued work without submitting it
@@ -1814,15 +1956,21 @@ class ExecutionGraph:
                     )
                     running[future] = agent_name
                     running_agents[future] = agent_instance
+                    running_task_ids[future] = task_id
+                    running_user_turns[future] = browser_turn
 
                 if not running:
                     # Nothing is running and nothing is left to submit (the
                     # loop above only leaves ``ready`` non-empty when the
-                    # concurrency limit is hit). No Agent remains that could
-                    # enqueue dynamic work or observe a pending stop, so the
-                    # next iteration cannot make progress: end the turn
-                    # instead of spinning here without sleep, emit or stop
-                    # check, which pinned target turns forever.
+                    # concurrency limit is hit). Close invocation acceptance
+                    # atomically so a late wake-up is never accepted into an
+                    # already-finished scheduler.
+                    with self._topology_lock:
+                        pending = any(self._user_turns.values())
+                        if not pending:
+                            self._scheduler_active = False
+                    if pending:
+                        continue
                     break
                 if self._shutdown_requested.is_set():
                     break
@@ -1841,8 +1989,8 @@ class ExecutionGraph:
                 for future in completed_futures:
                     agent_name = running.pop(future)
                     agent_instance = running_agents.pop(future)
-                    with self._topology_lock:
-                        task_id = self._task_by_agent.get(agent_name)
+                    task_id = running_task_ids.pop(future, None)
+                    browser_turn = running_user_turns.pop(future, False)
 
                     try:
                         outputs[agent_name] = future.result()
@@ -1888,14 +2036,15 @@ class ExecutionGraph:
                                 error=str(exc) or "Agent stopped by user",
                                 exception=exc,
                             )
-                            with self._topology_lock:
-                                stack = list(self._successors.get(agent_name, ()))
-                                while stack:
-                                    node = stack.pop()
-                                    if node in routed_out:
-                                        continue
-                                    routed_out.add(node)
-                                    stack.extend(self._successors.get(node, ()))
+                            if not browser_turn:
+                                with self._topology_lock:
+                                    stack = list(self._successors.get(agent_name, ()))
+                                    while stack:
+                                        node = stack.pop()
+                                        if node in routed_out:
+                                            continue
+                                        routed_out.add(node)
+                                        stack.extend(self._successors.get(node, ()))
                             continue
                         # --- Non-fatal agent failure ----------------------
                         # A failed Agent is a data point, not a swarm crash.
@@ -1922,14 +2071,16 @@ class ExecutionGraph:
                         # Dependents of a failed Agent cannot run (their input
                         # is missing); mark the whole downstream as skipped so
                         # the graph neither deadlocks nor fabricates input.
-                        with self._topology_lock:
-                            stack = list(self._successors.get(agent_name, ()))
-                            while stack:
-                                node = stack.pop()
-                                if node in routed_out:
-                                    continue
-                                routed_out.add(node)
-                                stack.extend(self._successors.get(node, ()))
+                        # A browser user turn is not a graph traversal.
+                        if not browser_turn:
+                            with self._topology_lock:
+                                stack = list(self._successors.get(agent_name, ()))
+                                while stack:
+                                    node = stack.pop()
+                                    if node in routed_out:
+                                        continue
+                                    routed_out.add(node)
+                                    stack.extend(self._successors.get(node, ()))
                         continue
 
                     # Snapshot topology state, then invoke any user-defined
@@ -1938,9 +2089,9 @@ class ExecutionGraph:
                         routing_fn = self._routers.get(agent_name)
                         successors = tuple(self._successors.get(agent_name, ()))
                         router_scope = set(self._router_scopes.get(agent_name, successors))
-                    if target_agent is not None:
-                        # A targeted user turn is deliberately not a graph
-                        # traversal.  The selected Agent alone receives it.
+                    if target_agent is not None or browser_turn:
+                        # Targeted and injected user turns are deliberately
+                        # not graph traversals: only that Agent runs.
                         continue
                     if routing_fn is not None:
                         output_text = self._output_to_text(outputs[agent_name])
