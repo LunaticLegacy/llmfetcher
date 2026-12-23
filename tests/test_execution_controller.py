@@ -161,6 +161,36 @@ class ExecutionControllerTests(unittest.TestCase):
         self.assertIsInstance(errors[0], ToolBatchCancelled)
 
 
+class _ImageSteering(str):
+    """Host steering string carrying durable image references."""
+
+    def __new__(cls, text: str, images: list[dict[str, object]]) -> "_ImageSteering":
+        value = super().__new__(cls, text)
+        value.images = images
+        return value
+
+
+class SteeringQueueTests(unittest.TestCase):
+    """Steering queue keeps image-only messages and drops empty plain ones."""
+
+    def test_steer_accepts_image_only_steering_and_drops_empty_strings(self) -> None:
+        controller = ExecutionController()
+        ref = {"attachment_id": "img_1", "media_type": "image/png", "detail": "auto"}
+        image_only = _ImageSteering("", [ref])
+        text_and_image = _ImageSteering("look", [ref])
+
+        controller.steer("")
+        controller.steer("   ")
+        controller.steer(image_only)
+        controller.steer(text_and_image)
+
+        queued = controller.drain_steers()
+        self.assertEqual(queued, [image_only, text_and_image])
+        self.assertEqual(queued[0].images, [ref])
+        self.assertEqual(queued[1].images, [ref])
+        self.assertEqual(controller.drain_steers(), [])
+
+
 class _BlockingHandler:
     """Minimal provider double whose close wakes a blocked completion call."""
 

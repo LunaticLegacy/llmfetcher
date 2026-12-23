@@ -664,6 +664,21 @@ class Agent:
             self._save_context()
         return compacted
 
+    def _apply_steers(self, steers: list[Any]) -> list[str]:
+        """Append drained steering inputs to context, preserving image references."""
+        messages: list[str] = []
+        for steer in steers:
+            text = str(steer)
+            messages.append(text)
+            steer_images = getattr(steer, "images", None) or ()
+            if steer_images:
+                self.context_handler.add_user_message(
+                    message=UserMessage(text, list(steer_images))
+                )
+            else:
+                self.context_handler.add_user_message(message=text)
+        return messages
+
     def _compact_for_image_budget(self, *, control: AgentRunControl | None = None) -> bool:
         """Compact before the next request reaches the image-count guard.
 
@@ -1358,14 +1373,12 @@ class Agent:
             # persistence and the complete tool batch, preserving one step.
             steers = control.drain_steers() if control is not None else []
             if steers:
-                steer_messages = [str(steer) for steer in steers]
+                steer_messages = self._apply_steers(steers)
                 steer_ids = [
                     steer_id for steer_id in
                     (getattr(steer, "steer_id", None) for steer in steers)
                     if isinstance(steer_id, str) and steer_id
                 ]
-                for steer in steers:
-                    self.context_handler.add_user_message(message=str(steer))
                 self._drain_internal_usage(name)
                 message = steer_messages[-1]
                 self._emit(

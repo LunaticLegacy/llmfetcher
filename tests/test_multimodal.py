@@ -274,5 +274,33 @@ class NativeVisionTests(unittest.TestCase):
         self.assertNotIn(DATA, text)
 
 
+class SteeringImageTests(unittest.TestCase):
+    """Agent steering keeps image references when appending user messages."""
+
+    def test_apply_steers_preserves_images(self) -> None:
+        from llmfetcher.agent import Agent
+
+        class _Steering(str):
+            def __new__(cls, text: str, images: list[dict[str, object]]) -> "_Steering":
+                value = super().__new__(cls, text)
+                value.images = images
+                return value
+
+        context = ContextHandlerLinear(MagicMock())
+        agent = SimpleNamespace(context_handler=context)
+        image_only = _Steering('', [REF])
+        text_only = 'plain'
+
+        messages = Agent._apply_steers(agent, [image_only, text_only])
+
+        self.assertEqual(messages, ['', 'plain'])
+        built = context.build_messages()
+        self.assertEqual(len(built), 2)
+        self.assertEqual(built[0].content, '')
+        self.assertEqual(list(built[0].images), [REF])
+        self.assertEqual(built[1].content, 'plain')
+        self.assertEqual(list(built[1].images), [])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -183,12 +183,21 @@ class ExecutionController:
         return self._force_changed
 
     def steer(self, message: str) -> None:
-        """Queue one non-empty steering message for the next safe boundary."""
-        if message.strip():
+        """Queue one steering message for the next safe boundary.
+
+        A message is non-empty when it has visible text or carries durable
+        image references (for example a host steering string subclass with an
+        ``images`` attribute). Image-only steering must survive this queue.
+        """
+        if message.strip() or getattr(message, "images", None):
             self._steers.put(message)
 
     def drain_steers(self) -> list[str]:
-        """Return and consume queued steering messages in FIFO order."""
+        """Return and consume queued steering messages in FIFO order.
+
+        Items are usually plain strings; hosts may queue string subclasses
+        carrying additional durable references such as images.
+        """
         messages: list[str] = []
         while True:
             try:

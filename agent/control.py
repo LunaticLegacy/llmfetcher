@@ -38,5 +38,9 @@ class AgentRunControl(Protocol):
         ...
 
     def drain_steers(self) -> list[str]:
-        """Return and consume queued user steering messages in FIFO order."""
+        """Return and consume queued user steering messages in FIFO order.
+
+        Implementations may return string subclasses that carry durable image
+        references alongside their text.
+        """
         ...
