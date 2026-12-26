@@ -19,6 +19,7 @@ from ..llm_types import (
     ToolParameter,
     ToolSchema,
     AssistantTurnInput,
+    LLMError,
     LLMOutput,
     LLMRequestCancelled,
     LLMToolCall,
@@ -209,6 +210,15 @@ class Agent:
         self._stop_turn_reason = ""
         self._termination_lock = threading.Lock()
         self.last_outcome: AgentRunOutcome | None = None
+        # Incomplete-round termination bookkeeping.  Identities are scoped to
+        # one invocation_id + round so duplicate reporters produce one fact.
+        self._terminated_rounds: set[tuple[str, int]] = set()
+        self._pending_resume_hint: dict[str, Any] | None = None
+        self._round_partial: dict[str, Any] = {}
+        # Bounded automatic recovery for a failed model round.  The retry
+        # budget comes from the configured backend ``max_retries`` so a host
+        # that disables retries keeps one-attempt behavior.
+        self._model_recovery_backoff_seconds = 1.0
 
         if enable_stop_turn:
             # This reserved tool is a control signal, not a business
@@ -308,6 +318,268 @@ class Agent:
             ]),
             handler=stop_turn,
         )
+
+    @staticmethod
+    def _control_force_stopped(control: AgentRunControl | None) -> bool:
+        """Return whether a control exposes an active force-stop event."""
+        event = getattr(control, "force_stopped", None)
+        try:
+            return bool(event is not None and event.is_set())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _control_stop_requested(control: AgentRunControl | None) -> bool:
+        """Return whether a control has any stop request."""
+        if control is None:
+            return False
+        try:
+            return bool(control.should_stop())
+        except Exception:
+            return False
+
+    def _model_recovery_limit(self) -> int:
+        """Return how many automatic retries a failed model round may use.
+
+        The host already configures ``max_retries`` on each backend.  Reusing
+        that value keeps one user-facing retry budget instead of introducing
+        a second setting that can silently disagree with provider retries.
+        """
+        configs: list[object] = []
+        backends = getattr(self.llm_fetcher, "backends", None)
+        if isinstance(backends, Mapping):
+            configs.extend(backends.values())
+        if not configs:
+            default = getattr(self.llm_fetcher, "default_backend_config", None)
+            if default is not None:
+                configs.append(default)
+        limit = 0
+        for config in configs:
+            try:
+                limit = max(limit, int(getattr(config, "max_retries", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+        return max(0, limit)
+
+    @staticmethod
+    def _is_recoverable_model_error(error: BaseException) -> bool:
+        """Return whether a model dispatch failure may be retried safely.
+
+        Provider/transport failures are transient candidates.  Cancellation,
+        trace persistence failures and programming errors are not retried:
+        repeating them would either violate a stop request or duplicate a
+        failure that is already known to be non-transient.
+        """
+        if isinstance(error, LLMRequestCancelled):
+            return False
+        return isinstance(error, (LLMError, TimeoutError, ConnectionError, OSError))
+
+    def _wait_before_model_recovery(
+        self,
+        retry_index: int,
+        control: AgentRunControl | None,
+    ) -> None:
+        """Wait with cancellation-aware exponential backoff before retrying."""
+        base = max(0.0, float(self._model_recovery_backoff_seconds))
+        delay = min(8.0, base * (2 ** max(0, retry_index)))
+        if delay <= 0:
+            return
+        deadline = time.monotonic() + delay
+        while True:
+            if self._control_stop_requested(control):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.1, remaining))
+
+    @staticmethod
+    def _error_payload(error: object) -> dict[str, str] | None:
+        """Normalize an exception/error mapping into bounded JSON fields."""
+        if error is None:
+            return None
+        if isinstance(error, Mapping):
+            kind = str(error.get("type") or "Error")
+            message = str(error.get("message") or error.get("detail") or "")
+        elif isinstance(error, BaseException):
+            kind = type(error).__name__
+            message = str(error)
+        else:
+            kind = "Error"
+            message = str(error)
+        return {"type": kind[:120], "message": message[:4000]}
+
+    @staticmethod
+    def _serialize_tool_result(raw: object) -> object:
+        """Project one tool result into the same shape as tools_completed."""
+        if isinstance(raw, ImageToolResult):
+            return {"text": raw.text, "images": raw.images}
+        if isinstance(raw, Exception):
+            return {"error": {"type": type(raw).__name__, "message": str(raw)[:4000]}}
+        return raw
+
+    @staticmethod
+    def _partial_values(partial: Mapping[str, Any] | None) -> tuple[str, str, str]:
+        """Return text/reasoning/tool-argument text from a partial state dict."""
+        def text_of(value: object) -> str:
+            if isinstance(value, list):
+                return "".join(str(item) for item in value)
+            return str(value or "")
+        if not isinstance(partial, Mapping):
+            return "", "", ""
+        return (
+            text_of(partial.get("content")),
+            text_of(partial.get("reasoning")),
+            text_of(partial.get("tool_arguments")),
+        )
+
+    def _terminate_uncommitted_round(
+        self,
+        round_idx: int,
+        *,
+        phase: str,
+        outcome: str,
+        error: object = None,
+        reason: str = "",
+        stop_requested: bool = False,
+        force_stopped: bool = False,
+        partial: Mapping[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        save_error: object = None,
+        committed: bool = False,
+    ) -> None:
+        """Persist and emit one idempotent ``agent:round_terminated`` fact.
+
+        Content/tool results received before termination are retained in the
+        event and in the pending continuation descriptor, while uncommitted
+        transcript rows are discarded so the model context keeps only its last
+        complete commit.
+        """
+        identity = getattr(self, "_trace_identity", {}) or {}
+        invocation_id = str(identity.get("invocation_id") or "")
+        key = (invocation_id, round_idx)
+        if key in self._terminated_rounds:
+            return
+        self._terminated_rounds.add(key)
+        content, reasoning, tool_arguments = self._partial_values(partial)
+        tool_entries = list(tools or [])
+        completed = [dict(t) for t in tool_entries if t.get("status") == "completed"]
+        failed = [dict(t) for t in tool_entries if t.get("status") == "failed"]
+        unconfirmed = [dict(t) for t in tool_entries if t.get("status") in {"unconfirmed", "running", "started"}]
+        not_started = [dict(t) for t in tool_entries if t.get("status") == "not_started"]
+        error_payload = self._error_payload(error)
+        save_payload = self._error_payload(save_error)
+        detail = reason.strip() or (error_payload or {}).get("message", "")
+        info: dict[str, object] = {
+            "round": round_idx,
+            "phase": phase,
+            "outcome": outcome,
+            "reason": detail,
+            "error": error_payload,
+            "completed_tools": completed,
+            "failed_tools": failed,
+            "unconfirmed_tools": unconfirmed,
+            "not_started_tools": not_started,
+        }
+        linear = getattr(self.context_handler, "linear", None)
+        # Composed handlers may keep transient ingest buffers tied to the
+        # transcript; prefer their discard hook, which also delegates to the
+        # inner linear handler.
+        discard = getattr(self.context_handler, "discard_uncommitted", None)
+        if callable(discard):
+            discard()
+        elif linear is not None and hasattr(linear, "discard_uncommitted"):
+            linear.discard_uncommitted()
+        # A stop after a committed round never creates a resume note.  Only
+        # uncommitted termination records the continuation descriptor.
+        if linear is not None and hasattr(linear, "record_resume_context"):
+            linear.record_resume_context(info)
+        self._pending_resume_hint = info
+        descriptor_error: object = save_error
+        if self.context_path is not None and save_error is None:
+            # The descriptor is an explicit continuation hint, persisted in
+            # handler metadata while the uncommitted transcript rows stay out.
+            try:
+                saved = self.context_handler.save(self.context_path)
+                if not saved:
+                    descriptor_error = getattr(self.context_handler, "last_save_error", None) or RuntimeError(
+                        "context checkpoint save returned false"
+                    )
+            except Exception as exc:  # a descriptor failure must stay visible
+                descriptor_error = exc
+        if descriptor_error is not None:
+            save_payload = self._error_payload(descriptor_error)
+        data: dict[str, Any] = {
+            "round": round_idx,
+            "round_id": f"{invocation_id}:{round_idx}",
+            "phase": phase,
+            "outcome": outcome,
+            "reason": detail,
+            "error": error_payload,
+            "stop_requested": bool(stop_requested),
+            "force_stopped": bool(force_stopped),
+            "committed": bool(committed),
+            "save_failed": bool(save_payload is not None),
+            "save_error": save_payload,
+            "assistant_content": content,
+            "reasoning_content": reasoning,
+            "tool_arguments": tool_arguments,
+            "tool_calls": tool_entries,
+            "context_timeline": int(
+                getattr(linear, "_committed_timeline", None)
+                if getattr(linear, "_committed_timeline", None) is not None
+                else getattr(linear, "_round", 0) or 0
+            ) if linear is not None else 0,
+            "timestamp": time.time(),
+        }
+        self._emit(
+            "agent",
+            getattr(self, "_agent_name_in_graph", ""),
+            "agent:round_terminated",
+            f"Round {round_idx} terminated during {phase} ({outcome})",
+            data=data,
+        )
+
+    @staticmethod
+    def _confirmation_tools(
+        requested_calls: list[dict[str, Any]],
+        executions: Mapping[int, ToolExecution[Any]] | None = None,
+        statuses: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build per-tool status rows for a cancelled or committed batch."""
+        entries: list[dict[str, Any]] = []
+        for index, call in enumerate(requested_calls):
+            entry: dict[str, Any] = {
+                "call_id": call.get("call_id"),
+                "stream_call_id": call.get("stream_call_id"),
+                "trace_tool_id": call.get("trace_tool_id"),
+                "name": call.get("name"),
+                "args": call.get("args"),
+                "arguments": call.get("args"),
+            }
+            execution = executions.get(index) if executions else None
+            status = statuses[index] if statuses is not None and index < len(statuses) else None
+            if execution is not None or status in {"completed", "failed"}:
+                if execution is None:
+                    entry["status"] = "failed"
+                    entry["ok"] = False
+                    continue
+                raw_result = execution.result
+                ok = not isinstance(raw_result, Exception)
+                if isinstance(raw_result, dict) and raw_result.get("ok") is False:
+                    ok = False
+                entry.update({
+                    "status": "completed" if ok else "failed",
+                    "ok": ok,
+                    "result": Agent._serialize_tool_result(raw_result),
+                    "duration_ms": execution.duration_ms,
+                })
+            elif status in {"running", "started"}:
+                entry["status"] = "unconfirmed"
+            else:
+                entry["status"] = "not_started"
+            entries.append(entry)
+        return entries
 
     def _set_outcome(
         self,
@@ -758,8 +1030,25 @@ class Agent:
             A complete backend-neutral output suitable for the normal tool and
             context pipeline.
         """
-        content: list[str] = []
-        reasoning: list[str] = []
+        partial = getattr(self, "_round_partial", None)
+        if not isinstance(partial, dict):
+            partial = {}
+            self._round_partial = partial
+        content = partial.get("content")
+        if not isinstance(content, list):
+            content = []
+            partial["content"] = content
+        reasoning = partial.get("reasoning")
+        if not isinstance(reasoning, list):
+            reasoning = []
+            partial["reasoning"] = reasoning
+        tool_arguments = partial.get("tool_arguments")
+        if not isinstance(tool_arguments, list):
+            if isinstance(tool_arguments, str) and tool_arguments:
+                tool_arguments = [tool_arguments]
+            else:
+                tool_arguments = []
+            partial["tool_arguments"] = tool_arguments
         calls: list[LLMToolCall] = []
         channel = "content"
         tool_payload: list[str] = []
@@ -822,7 +1111,9 @@ class Agent:
                 tool_stream_call_id = None
                 continue
             if channel == "tool_call":
+                partial["phase"] = "tool_arguments"
                 tool_payload.append(chunk)
+                tool_arguments.append(chunk)
                 self._emit(
                     "agent", name, "agent:stream_delta", "Streamed tool arguments",
                     data={
@@ -834,6 +1125,7 @@ class Agent:
                     },
                 )
                 continue
+            partial["phase"] = "model_generation"
             target = reasoning if channel == "reasoning" else content
             target.append(chunk)
             self._emit(
@@ -925,6 +1217,7 @@ class Agent:
         name = self._agent_name_in_graph
 
         self._trace_identity = {'invocation_id': uuid.uuid4().hex}
+        self._terminated_rounds = set()
         self._trace_tools = {}
         self._trace_internal_results = []
         backend: LLMBackendConfig = self.llm_fetcher.default_backend_config
@@ -960,6 +1253,18 @@ class Agent:
         # after loading so a prior checkpoint cannot overwrite the UI choice.
         loaded_linear = self.context_handler.linear
         loaded_linear.compress_threshold = desired_context_threshold
+        # Explicit continuation consumes a pending termination descriptor into
+        # a concise derived note.  The note is persisted in handler metadata
+        # and never becomes a durable transcript turn.
+        activate = getattr(loaded_linear, "begin_explicit_run", None) or getattr(loaded_linear, "activate_resume_note", None)
+        activated = activate() if callable(activate) else None
+        if not activated and self._pending_resume_hint:
+            if hasattr(loaded_linear, "record_resume_context"):
+                loaded_linear.record_resume_context(self._pending_resume_hint)
+                activate = getattr(loaded_linear, "begin_explicit_run", None) or getattr(loaded_linear, "activate_resume_note", None)
+                if callable(activate):
+                    activate()
+        self._pending_resume_hint = None
         if verbose:
             if not load_result:
                 print(
@@ -1026,51 +1331,125 @@ class Agent:
                 },
             )
 
-            try:
-                fetch_kwargs = dict(
-                    msg=message_input,
-                    system_prompt=prompt,
-                    temperature=resolved_temperature,
-                    context_handler=self.context_handler,
-                    context_composer=self.context_composer,
-                    max_tokens=resolved_max_tokens,
-                    output_reasoning=self.output_reasoning,
-                    thinking_mode=resolved_thinking_mode,
-                    reasoning_effort=resolved_reasoning_effort,
-                    tools=self.tool_handler.get_all_tools(),
-                    on_request=lambda request: self._trace_request(name, round_idx, request),
-                    on_retry=lambda retry_index: self._emit(
+            recovery_attempt = 0
+            recovery_limit = self._model_recovery_limit()
+            while True:
+                self._round_partial = {
+                    "content": [],
+                    "reasoning": [],
+                    "tool_arguments": [],
+                    "phase": "model_generation",
+                }
+                try:
+                    fetch_kwargs = dict(
+                        msg=message_input,
+                        system_prompt=prompt,
+                        temperature=resolved_temperature,
+                        context_handler=self.context_handler,
+                        context_composer=self.context_composer,
+                        max_tokens=resolved_max_tokens,
+                        output_reasoning=self.output_reasoning,
+                        thinking_mode=resolved_thinking_mode,
+                        reasoning_effort=resolved_reasoning_effort,
+                        tools=self.tool_handler.get_all_tools(),
+                        on_request=lambda request: self._trace_request(name, round_idx, request),
+                        on_retry=lambda retry_index: self._emit(
+                            "agent", name, "agent:retry",
+                            f"Retrying LLM request for round {round_idx} "
+                            f"(retry {retry_index + 1})",
+                            data={
+                                "round": round_idx,
+                                "retry_index": retry_index,
+                                "attempt": retry_index + 1,
+                            },
+                        ),
+                    )
+                    model_started_at = time.perf_counter()
+                    result = (
+                        self._stream_model_response(
+                            name=name, round_idx=round_idx, control=control, **fetch_kwargs
+                        )
+                        if resolved_stream
+                        else self._fetch_model_with_force_stop(control=control, **fetch_kwargs)
+                    )
+                    model_duration_ms = round((time.perf_counter() - model_started_at) * 1000)
+                    break
+                except (AgentRunStopped, LLMRequestCancelled) as exc:
+                    self._emit('agent', name, 'agent:model_failed', 'Model dispatch cancelled',
+                               data={'round':round_idx,'cancelled':True,'error':{'type':type(exc).__name__,'message':str(exc)}})
+                    self._terminate_uncommitted_round(
+                        round_idx,
+                        phase=str(self._round_partial.get("phase") or "model_generation"),
+                        outcome="stopped",
+                        error=exc,
+                        reason=str(exc),
+                        stop_requested=True,
+                        force_stopped=self._control_force_stopped(control),
+                        partial=self._round_partial,
+                    )
+                    self._set_outcome(AgentRunTermination.USER_STOPPED, round_idx)
+                    if isinstance(exc, AgentRunStopped):
+                        raise
+                    raise AgentRunStopped(str(exc)) from exc
+                except Exception as exc:
+                    self._emit('agent', name, 'agent:model_failed', 'Model dispatch failed',
+                               data={'round': round_idx, 'error': {'type': type(exc).__name__, 'message': str(exc)}})
+                    can_recover = (
+                        recovery_attempt < recovery_limit
+                        and not self._control_stop_requested(control)
+                        and self._is_recoverable_model_error(exc)
+                    )
+                    if not can_recover:
+                        self._terminate_uncommitted_round(
+                            round_idx,
+                            phase=str(self._round_partial.get("phase") or "model_generation"),
+                            outcome="failed",
+                            error=exc,
+                            reason=str(exc),
+                            stop_requested=self._control_stop_requested(control),
+                            force_stopped=self._control_force_stopped(control),
+                            partial=self._round_partial,
+                        )
+                        raise
+                    recovery_attempt += 1
+                    self._emit(
                         "agent", name, "agent:retry",
-                        f"Retrying LLM request for round {round_idx} "
-                        f"(retry {retry_index + 1})",
+                        f"Recovering LLM round {round_idx} after model failure "
+                        f"(retry {recovery_attempt})",
                         data={
                             "round": round_idx,
-                            "retry_index": retry_index,
-                            "attempt": retry_index + 1,
+                            "retry_index": recovery_attempt - 1,
+                            "attempt": recovery_attempt,
+                            "scope": "round",
+                            "recovery": True,
+                            "error": self._error_payload(exc),
                         },
-                    ),
-                )
-                model_started_at = time.perf_counter()
-                result = (
-                    self._stream_model_response(
-                        name=name, round_idx=round_idx, control=control, **fetch_kwargs
                     )
-                    if resolved_stream
-                    else self._fetch_model_with_force_stop(control=control, **fetch_kwargs)
-                )
-                model_duration_ms = round((time.perf_counter() - model_started_at) * 1000)
-            except (AgentRunStopped, LLMRequestCancelled) as exc:
-                self._emit('agent', name, 'agent:model_failed', 'Model dispatch cancelled',
-                           data={'round':round_idx,'cancelled':True,'error':{'type':type(exc).__name__,'message':str(exc)}})
-                self._set_outcome(AgentRunTermination.USER_STOPPED, round_idx)
-                if isinstance(exc, AgentRunStopped):
-                    raise
-                raise AgentRunStopped(str(exc)) from exc
-            except Exception as exc:
-                self._emit('agent', name, 'agent:model_failed', 'Model dispatch failed',
-                           data={'round': round_idx, 'error': {'type': type(exc).__name__, 'message': str(exc)}})
-                raise
+                    self._wait_before_model_recovery(recovery_attempt - 1, control)
+                    if self._control_stop_requested(control):
+                        self._terminate_uncommitted_round(
+                            round_idx,
+                            phase=str(self._round_partial.get("phase") or "model_generation"),
+                            outcome="stopped",
+                            error=exc,
+                            reason=str(exc),
+                            stop_requested=True,
+                            force_stopped=self._control_force_stopped(control),
+                            partial=self._round_partial,
+                        )
+                        self._set_outcome(AgentRunTermination.USER_STOPPED, round_idx)
+                        raise AgentRunStopped(str(exc)) from exc
+                    # Start a fresh dispatch attempt within the same logical
+                    # round.  The uncommitted user message stays in memory so
+                    # the retry sees the same request; only the failed
+                    # attempt's partial output and trace tool identities are
+                    # discarded.
+                    self._trace_identity.pop('trace_attempt_id', None)
+                    self._trace_tools = {}
 
+            self._round_partial["content"] = [result.content]
+            self._round_partial["reasoning"] = [result.reasoning_content or ""]
+            self._round_partial["phase"] = "model_response"
             if not self._trace_identity.get('trace_attempt_id'):
                 self._trace_identity['trace_attempt_id'] = uuid.uuid4().hex
             trace_calls = []
@@ -1112,6 +1491,7 @@ class Agent:
                 print("Tool calls: ", result.tool_calls)
                 print("Tool calls nums: ", len(result.tool_calls))
 
+            completed_calls: list[dict[str, Any]] = []
             # parse for tool call. batch execution.
             if result.tool_calls:
                 requested_calls = [
@@ -1137,7 +1517,38 @@ class Agent:
                         list(result.tool_calls),
                     )
                 )
+                self._round_partial["phase"] = "tool_execution"
                 tool_started_at = time.perf_counter()
+                # Force-stop before any handler starts: no tool has started,
+                # so every requested call is provably not_started.  Do not
+                # claim start events for calls that will never execute.
+                if _supports_force_control(control) and self._control_force_stopped(control):
+                    statuses = ["not_started"] * len(requested_calls)
+                    exc = ToolBatchCancelled(
+                        "Tool batch cancelled before execution by force-stop",
+                        statuses=statuses,
+                    )
+                    tool_entries = self._confirmation_tools(requested_calls, None, statuses)
+                    self._terminate_uncommitted_round(
+                        round_idx,
+                        phase="tool_execution",
+                        outcome="stopped",
+                        error=exc,
+                        reason=str(exc),
+                        stop_requested=True,
+                        force_stopped=True,
+                        partial=self._round_partial,
+                        tools=tool_entries,
+                    )
+                    self._set_outcome(AgentRunTermination.USER_STOPPED, round_idx)
+                    self._emit(
+                        "agent", name, "agent:stopped",
+                        "Force-stopped before tool execution",
+                        data={**self.last_outcome.to_dict(), "round": round_idx,
+                              "phase": "tool_execution", "committed": False,
+                              "stop_requested": True, "force_stopped": True},
+                    )
+                    raise AgentRunStopped(str(exc), last_output=result) from exc
                 for call in requested_calls:
                     self._emit(
                         "agent", name, "agent:tool_started", "Tool execution started",
@@ -1159,11 +1570,29 @@ class Agent:
                         ),
                     )
                 except ToolBatchCancelled as exc:
+                    tool_entries = self._confirmation_tools(
+                        requested_calls,
+                        exc.executions,
+                        exc.statuses,
+                    )
+                    self._terminate_uncommitted_round(
+                        round_idx,
+                        phase="tool_execution",
+                        outcome="stopped",
+                        error=exc,
+                        reason=str(exc),
+                        stop_requested=True,
+                        force_stopped=True,
+                        partial=self._round_partial,
+                        tools=tool_entries,
+                    )
                     self._set_outcome(AgentRunTermination.USER_STOPPED, round_idx)
                     self._emit(
                         "agent", name, "agent:stopped",
                         "Force-stopped during tool execution",
-                        data=self.last_outcome.to_dict() if self.last_outcome else {},
+                        data={**self.last_outcome.to_dict(), "round": round_idx,
+                              "phase": "tool_execution", "committed": False,
+                              "stop_requested": True, "force_stopped": True},
                     )
                     raise AgentRunStopped(str(exc), last_output=result) from exc
                 executed_calls: List[tuple[LLMToolCall, ToolExecution[Any]]] = list(
@@ -1300,19 +1729,55 @@ class Agent:
                 created_at=response_completed_at,
             )
 
-            self.context_handler.add_assistant_message(
-                turn,
-                tool_results,
-                controller=(control if _supports_force_control(control) else None),
-            )
-            self.context_handler.apply_pending_branch_commands()
-            self._drain_internal_usage(name)
+            try:
+                self.context_handler.add_assistant_message(
+                    turn,
+                    tool_results,
+                    controller=(control if _supports_force_control(control) else None),
+                )
+                self.context_handler.apply_pending_branch_commands()
+                self._drain_internal_usage(name)
 
-            # A completed model response and its complete tool batch form the
-            # smallest safe resume boundary.  Checkpoint it immediately so a
-            # process crash, force-stop, or later model failure cannot erase
-            # every turn produced by a long-running Agent invocation.
-            self._save_context()
+                # A completed model response and its complete tool batch form
+                # the smallest safe resume boundary.  Checkpoint it immediately
+                # so a process crash, force-stop, or later model failure cannot
+                # erase every turn produced by a long-running Agent invocation.
+                self._save_context()
+            except ContextSaveError as exc:
+                commit_tools = [
+                    {**entry, "status": "completed" if entry.get("ok") else "failed"}
+                    for entry in completed_calls
+                ]
+                self._terminate_uncommitted_round(
+                    round_idx,
+                    phase="context_commit",
+                    outcome="failed",
+                    error=exc,
+                    reason="context checkpoint could not be persisted",
+                    stop_requested=self._control_stop_requested(control),
+                    force_stopped=self._control_force_stopped(control),
+                    partial=self._round_partial,
+                    tools=commit_tools,
+                    save_error=exc,
+                )
+                raise
+            except Exception as exc:
+                commit_tools = [
+                    {**entry, "status": "completed" if entry.get("ok") else "failed"}
+                    for entry in completed_calls
+                ]
+                self._terminate_uncommitted_round(
+                    round_idx,
+                    phase="context_commit",
+                    outcome="failed",
+                    error=exc,
+                    reason=str(exc),
+                    stop_requested=self._control_stop_requested(control),
+                    force_stopped=self._control_force_stopped(control),
+                    partial=self._round_partial,
+                    tools=commit_tools,
+                )
+                raise
             self._emit(
                 "agent",
                 name,
@@ -1353,7 +1818,6 @@ class Agent:
             # Persist before checking controls because stops are observed only
             # after a completed response and its complete tool batch.
             if control is not None and control.should_stop():
-                self._save_context()
                 outcome = self._set_outcome(
                     AgentRunTermination.USER_STOPPED,
                     round_idx,
@@ -1362,7 +1826,10 @@ class Agent:
                 self._emit(
                     "agent", name, "agent:stopped",
                     f"Stopped after round {round_idx}",
-                    data=outcome.to_dict(),
+                    data={**outcome.to_dict(), "round": round_idx,
+                          "phase": "round_boundary", "committed": True,
+                          "stop_requested": True,
+                          "force_stopped": self._control_force_stopped(control)},
                 )
                 raise AgentRunStopped(
                     "Agent stopped after the current step",
@@ -1405,7 +1872,13 @@ class Agent:
             self._save_context()
             raise AgentRunLimitReached(outcome.detail)
 
-        save_result = self._save_context()
+        try:
+            save_result = self._save_context()
+        except ContextSaveError as exc:
+            # The last completed round was already checkpointed inside the
+            # loop; a redundant final save failure must not fabricate a new
+            # uncommitted round card.
+            raise
         if verbose:
             if not save_result:
                 print("Context saving failed.")

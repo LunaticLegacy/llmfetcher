@@ -14,7 +14,35 @@ ToolHandler = Callable[..., object]
 
 
 class ToolBatchCancelled(RuntimeError):
-    """Signal that force-stop abandoned the active tool batch."""
+    """Signal that force-stop abandoned the active tool batch.
+
+    The batch owner still receives a status snapshot so already-confirmed
+    results survive cancellation and unconfirmed side effects stay visible.
+    ``executions`` maps each original batch index to its completed
+    :class:`ToolExecution`, while ``statuses`` uses ``completed``, ``failed``,
+    ``running`` (started but unconfirmed) or ``not_started``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        executions: Mapping[int, "ToolExecution[object]"] | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.executions = dict(executions or {})
+        self.statuses = list(statuses or ())
+
+    def execution(self, index: int) -> "ToolExecution[object] | None":
+        """Return one confirmed execution record by original batch index."""
+        return self.executions.get(index)
+
+    def status(self, index: int) -> str:
+        """Return one batch item status, defaulting to ``not_started``."""
+        if 0 <= index < len(self.statuses):
+            return self.statuses[index]
+        return "not_started"
 
 
 @dataclass
@@ -162,10 +190,14 @@ class ToolExecutor:
 
         results: list[object] = [None] * n
         durations: list[int] = [0] * n
+        statuses: list[str] = ["not_started"] * n
+        started_indexes: set[int] = set()
         lock = threading.Lock()
 
         if controller is not None and controller.force_stopped.is_set():
-            raise ToolBatchCancelled("Tool batch cancelled by force-stop")
+            raise ToolBatchCancelled(
+                "Tool batch cancelled by force-stop", statuses=statuses,
+            )
 
         executor = ThreadPoolExecutor(max_workers=self._max_concurrency)
         futures: list[Future[None]] = []
@@ -185,6 +217,10 @@ class ToolExecutor:
                     handler: ToolHandler,
                     kwargs: Mapping[str, object],
                 ) -> None:
+                    # Record actual execution start; a queued future cancelled
+                    # before the worker runs must remain provably not_started.
+                    with lock:
+                        started_indexes.add(i)
                     started_at = time.perf_counter()
                     try:
                         with bind_execution_controller(controller):
@@ -195,6 +231,7 @@ class ToolExecutor:
                     with lock:
                         results[i] = result
                         durations[i] = duration_ms
+                        statuses[i] = "failed" if isinstance(result, Exception) else "completed"
 
                 futures.append(
                     executor.submit(submit_one, idx, fn, arguments_list[idx])
@@ -214,7 +251,26 @@ class ToolExecutor:
             if force_cancelled:
                 for future in pending:
                     future.cancel()
-                raise ToolBatchCancelled("Tool batch cancelled by force-stop")
+                with lock:
+                    confirmed = {
+                        i: ToolExecution[object](result=results[i], duration_ms=durations[i])
+                        for i in range(n)
+                        if statuses[i] in {"completed", "failed"}
+                    }
+                    snapshot = list(statuses)
+                # A future that was cancelled before running remains
+                # ``not_started``; an already-running future whose result was
+                # never confirmed becomes ``running`` (started, unconfirmed).
+                for i in range(n):
+                    if snapshot[i] != "not_started":
+                        continue
+                    if i in started_indexes:
+                        snapshot[i] = "running"
+                raise ToolBatchCancelled(
+                    "Tool batch cancelled by force-stop",
+                    executions=confirmed,
+                    statuses=snapshot,
+                )
         finally:
             executor.shutdown(wait=not force_cancelled, cancel_futures=force_cancelled)
 

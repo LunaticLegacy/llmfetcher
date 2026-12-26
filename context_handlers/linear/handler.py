@@ -74,6 +74,105 @@ from .compaction import (
 )
 
 
+
+
+_RESUME_PHASE_LABELS = {
+    "model_generation": "模型生成",
+    "tool_arguments": "工具参数生成",
+    "tool_execution": "工具执行",
+    "context_commit": "上下文提交",
+}
+
+def _bounded_text(value: object, limit: int = 160) -> str:
+    text = str(value or "").strip().replace("\n", " ")
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+def _sanitize_resume_context(info: dict[str, object]) -> dict[str, object]:
+    """Keep bounded, credential-free continuation facts in handler metadata."""
+    def tool_entry(raw: object) -> dict[str, object] | None:
+        if not isinstance(raw, dict):
+            return None
+        name = _bounded_text(raw.get("name"), 80)
+        if not name:
+            return None
+        entry: dict[str, object] = {"name": name}
+        for key in ("call_id", "status", "error"):
+            value = raw.get(key)
+            if value is not None:
+                entry[key] = _bounded_text(value, 120)
+        arguments = raw.get("arguments", raw.get("args"))
+        if arguments is not None:
+            try:
+                rendered = json.dumps(arguments, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                rendered = str(arguments)
+            entry["arguments"] = _bounded_text(rendered, 240)
+        return entry
+    result: dict[str, object] = {}
+    for key in ("round", "phase", "outcome", "reason"):
+        value = info.get(key)
+        if value is not None:
+            result[key] = _bounded_text(value, 240) if key in {"phase", "outcome", "reason"} else value
+    error = info.get("error")
+    if isinstance(error, dict):
+        result["error"] = {
+            "type": _bounded_text(error.get("type"), 80),
+            "message": _bounded_text(error.get("message"), 240),
+        }
+    elif error:
+        result["error"] = {"type": "Error", "message": _bounded_text(error, 240)}
+    for key in ("completed_tools", "failed_tools", "unconfirmed_tools", "not_started_tools"):
+        raw_items = info.get(key)
+        if isinstance(raw_items, (list, tuple)):
+            kept = [item for item in (tool_entry(raw) for raw in raw_items) if item is not None]
+            if kept:
+                result[key] = kept
+    return result
+
+def format_resume_note(info: dict[str, object]) -> str:
+    """Render the concise continuation instruction for one terminated round."""
+    phase = str(info.get("phase") or "unknown")
+    phase_label = _RESUME_PHASE_LABELS.get(phase, phase)
+    outcome = str(info.get("outcome") or "interrupted")
+    reason = _bounded_text(info.get("reason"), 200)
+    lead = f"上一轮未提交的调用在「{phase_label}」阶段终止（{outcome}）"
+    if reason:
+        lead += f"：{reason}"
+    lines = [lead + "。模型上下文只保留最后一次完整提交，未完成轮次仅作为执行历史保留。"]
+    def render_tools(label: str, items: object) -> str | None:
+        if not isinstance(items, list) or not items:
+            return None
+        parts = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "tool")
+            args = item.get("arguments")
+            detail = f"{name}({args})" if args else name
+            status = item.get("status")
+            if status:
+                detail += f"[{status}]"
+            parts.append(detail)
+        return f"{label}：" + "；".join(parts)
+    completed = render_tools("已完成的操作", info.get("completed_tools"))
+    failed = render_tools("失败的操作", info.get("failed_tools"))
+    unconfirmed = render_tools("结果未确认的操作", info.get("unconfirmed_tools"))
+    not_started = render_tools("尚未开始的操作", info.get("not_started_tools"))
+    for line in (completed, failed):
+        if line:
+            lines.append(line + "。")
+    if unconfirmed:
+        lines.append(unconfirmed + "。这些副作用可能已经发生；重试前先核对实际状态，禁止盲目重放写操作。")
+    if not_started:
+        lines.append(not_started + "。")
+    error = info.get("error")
+    if isinstance(error, dict) and error.get("message"):
+        kind = str(error.get("type") or "Error")
+        lines.append(f"错误：{kind}: {_bounded_text(error.get('message'), 240)}。")
+    lines.append("请基于最后一次完整提交继续，并在需要重试前核对待核查项。")
+    return "\n".join(lines)
+
+
 class ContextHandlerLinear(ContextHandler):
     """A simple context handler that stores messages in a flat list.
 
@@ -171,10 +270,21 @@ class ContextHandlerLinear(ContextHandler):
         # Set by a successful compaction so the next build_messages() appends
         # a derived resume user turn (never stored, never persisted).
         self._pending_resume: bool = False
+        # Explicit continuation metadata for an uncommitted terminated round.
+        # ``pending_resume_context`` is recorded at termination; the next
+        # explicit run consumes it into a concise derived ``resume_note``.
+        # Neither field enters the model transcript as a durable turn.
+        self.pending_resume_context: dict[str, object] | None = None
+        self.resume_note: str | None = None
         # SQLite checkpoint high-water marks mean ordinary saves append only
         # newly created timeline rows instead of rewriting the transcript.
         self._storage_message_high_water = 0
         self._storage_archive_high_water = 0
+        # Highest timeline successfully committed (or every in-memory item for
+        # an unbound handler).  discard_uncommitted() relies on this instead of
+        # storage high-water marks so memory-only handlers keep prior commits.
+        self._committed_timeline = 0
+        self._checkpoint_loaded = False
         self._checkpoint_path: Path | None = None
         self._checkpoint_writer = None
         self._durable: DurableContextStore | None = None
@@ -205,9 +315,13 @@ class ContextHandlerLinear(ContextHandler):
         self._persisted_result_ids = set()
         self._round = 0
         self._pending_resume = False
+        self.pending_resume_context = None
+        self.resume_note = None
         self._usage_records.clear()
         self._storage_message_high_water = 0
         self._storage_archive_high_water = 0
+        self._committed_timeline = 0
+        self._checkpoint_loaded = False
         return True
 
     def drain_usage_records(self) -> list[UsageRecord]:
@@ -282,6 +396,10 @@ class ContextHandlerLinear(ContextHandler):
         # A real user turn supersedes any derived resume prompt left by a
         # previous compaction.
         self._pending_resume = False
+        if not self._checkpoint_loaded and self._checkpoint_path is None and self._durable is None and not self._legacy_format:
+            # A memory-only handler has no separate commit step: appending a
+            # real user turn makes it part of the committed transcript.
+            self._committed_timeline = max(self._committed_timeline, self._round)
 
     @override
     def add_assistant_message(
@@ -358,6 +476,13 @@ class ContextHandlerLinear(ContextHandler):
             round_duration_ms=turn.round_duration_ms,
             created_at=turn.created_at,
         ))
+        # A durable assistant turn is the new complete commit; a temporary
+        # continuation note must not accompany later unrelated requests.
+        self.resume_note = None
+        if not self._checkpoint_loaded and self._checkpoint_path is None and self._durable is None and not self._legacy_format:
+            # No persistence boundary owns this transcript yet: appending the
+            # assistant turn is itself the commit.
+            self._committed_timeline = max(self._committed_timeline, self._round)
 
         # Auto-trigger compaction when context exceeds threshold.
         context_size: int = self._estimate_context_size()
@@ -642,6 +767,75 @@ class ContextHandlerLinear(ContextHandler):
         )
         return True
 
+    # -- terminated-round continuation notes --------------------------------
+
+    def record_resume_context(self, info: dict[str, object]) -> None:
+        """Remember why a round terminated without committing transcript rows.
+
+        The descriptor is persisted in handler metadata, never as a model
+        message.  It becomes a concise ``resume_note`` only when an explicit
+        continuation starts through :meth:`activate_resume_note`.
+        """
+        self.pending_resume_context = _sanitize_resume_context(info)
+        self.resume_note = None
+
+    def activate_resume_note(self) -> str | None:
+        """Consume a pending termination descriptor into one derived note.
+
+        Called only at the start of an explicit Agent run/revive.  Returns
+        ``None`` when the previous invocation committed normally.
+        """
+        if self.pending_resume_context is None:
+            return self.resume_note
+        note = format_resume_note(self.pending_resume_context)
+        self.pending_resume_context = None
+        self.resume_note = note
+        return note
+
+    def begin_explicit_run(self) -> str | None:
+        """Consume a resume descriptor only for a new explicit Agent run.
+
+        The note is written into the checkpoint immediately so a crash after
+        activation still leaves the continuation context available.  When no
+        checkpoint is bound, the in-memory note is sufficient.
+        """
+        activated = self.activate_resume_note()
+        if activated and self._checkpoint_path is not None:
+            try:
+                self.save(self._checkpoint_path)
+            except Exception:
+                pass
+        return activated
+
+    def discard_uncommitted(self) -> None:
+        """Drop transcript rows that were never committed to durable storage.
+
+        An incomplete model/tool round may have appended a user or assistant
+        item in memory before force-stop or save failure.  The model context
+        must keep only the last complete commit, so those rows are discarded
+        before the pending continuation descriptor is stored.
+        """
+        committed = self._committed_timeline
+        kept: list[ContextItem] = []
+        discarded_result_ids: set[str] = set()
+        for item in self.messages:
+            if item.timeline <= committed:
+                kept.append(item)
+                continue
+            if item.kind == "assistant":
+                for call in cast(AssistantContextItem, item).tool_calls:
+                    if call.result_id is not None:
+                        discarded_result_ids.add(call.result_id.value)
+        self.messages = kept
+        for result_id in discarded_result_ids:
+            if result_id not in self._persisted_result_ids:
+                self.tool_results.pop(result_id, None)
+        # Never reuse a timeline already written to a row store; an uncommitted
+        # legacy save can advance the storage high-water mark before its pointer
+        # replacement fails.
+        self._round = max(committed, self._storage_message_high_water)
+        self.resume_note = None
+
     def get_prev_messages(self) -> List[ContextItem]:
         """Return the stored conversation history."""
         result: List[ContextItem] = list(self.messages)
@@ -669,6 +863,8 @@ class ContextHandlerLinear(ContextHandler):
         messages = list(assembled.messages)
         if system_prompt:
             messages.insert(0, RequestMessage(role="system", content=system_prompt))
+        if self.resume_note:
+            messages.append(RequestMessage(role="user", content=self.resume_note))
         return messages
 
     def block_source_catalog(self) -> tuple[ContextBlockSource, ...]:
@@ -746,6 +942,15 @@ class ContextHandlerLinear(ContextHandler):
         add(previous, ContextPosition.PREVIOUS, "linear.previous", resume=self._pending_resume and not current)
         add(last_round, ContextPosition.LAST_ROUND, "linear.last_round")
         add(current, ContextPosition.CURRENT_INPUT, "linear.current_input")
+        if self.resume_note:
+            message = RequestMessage(role="user", content=self.resume_note)
+            blocks.append(ContextBlock(
+                role=message.role,
+                content=message.content or "",
+                source="linear.current_input",
+                position=ContextPosition.CURRENT_INPUT,
+                message=message,
+            ))
         return blocks
 
     # -- compaction helpers ------------------------------------------------
@@ -840,6 +1045,10 @@ class ContextHandlerLinear(ContextHandler):
             }
             if self.context_editing:
                 data["context_editing"] = cast(JsonValue, dict(self.context_editing))
+            if self.pending_resume_context:
+                data["pending_resume_context"] = cast(JsonValue, dict(self.pending_resume_context))
+            if self.resume_note:
+                data["resume_note"] = self.resume_note
             committed_graph = graph_checkpoint if graph_checkpoint is not None else self.graph_checkpoint
             if committed_graph:
                 data["graph_checkpoint"] = committed_graph
@@ -868,6 +1077,8 @@ class ContextHandlerLinear(ContextHandler):
                 raise
             self.checkpoint_generation = generation
             self.graph_checkpoint = committed_graph
+            self._committed_timeline = max(self._committed_timeline, self._round)
+            self._checkpoint_loaded = True
             return True
         except (OSError, TypeError, ValueError) as exc:
             self.last_save_error = exc
@@ -964,6 +1175,12 @@ class ContextHandlerLinear(ContextHandler):
             graph_checkpoint = pointer.get("graph_checkpoint")
             if graph_checkpoint is not None and not isinstance(graph_checkpoint, str):
                 raise ValueError("graph_checkpoint must be a string")
+            pending_resume_context = pointer.get("pending_resume_context")
+            if pending_resume_context is not None and not isinstance(pending_resume_context, dict):
+                raise ValueError("pending_resume_context must be an object")
+            resume_note = pointer.get("resume_note")
+            if resume_note is not None and not isinstance(resume_note, str):
+                raise ValueError("resume_note must be a string")
             editing = pointer.get("context_editing")
             if editing is None:
                 editing = {}
@@ -984,8 +1201,12 @@ class ContextHandlerLinear(ContextHandler):
             self.checkpoint_generation = generation
             self.graph_checkpoint = graph_checkpoint
             self.context_editing = dict(editing)
+            self.pending_resume_context = dict(pending_resume_context) if pending_resume_context else None
+            self.resume_note = resume_note
             self._storage_message_high_water = message_high_water
             self._storage_archive_high_water = archive_high_water
+            self._committed_timeline = max(restored_round, message_high_water)
+            self._checkpoint_loaded = True
             # The resume prompt is derived state, never persisted.
             self._pending_resume = False
             return True
@@ -1017,7 +1238,13 @@ class ContextHandlerLinear(ContextHandler):
         self.checkpoint_generation=head.checkpoint_generation
         self.graph_checkpoint=head.handler_state.get('graph_checkpoint')
         self.context_editing=dict(head.handler_state.get('context_editing',{}))
+        pending=head.handler_state.get('pending_resume_context')
+        note=head.handler_state.get('resume_note')
+        self.pending_resume_context=dict(pending) if isinstance(pending,dict) else None
+        self.resume_note=note if isinstance(note,str) else None
         self._storage_message_high_water=max((item.timeline for item in messages),default=0)
+        self._committed_timeline=max(head.round, self._storage_message_high_water)
+        self._checkpoint_loaded=True
         self._storage_archive_high_water=archive_max;self._pending_resume=bool(abstract and not messages)
         self._pending_compaction=None
         return True
@@ -1036,6 +1263,10 @@ class ContextHandlerLinear(ContextHandler):
             archived=[item for item in self.archive if item.timeline>self._storage_archive_high_water]
             results=[record for identity,record in self.tool_results.items() if identity not in self._persisted_result_ids or replace_active]
             state={'context_editing':dict(self.context_editing)}
+            if self.pending_resume_context:
+                state['pending_resume_context']=dict(self.pending_resume_context)
+            if self.resume_note:
+                state['resume_note']=self.resume_note
             graph=graph_checkpoint if graph_checkpoint is not None else self.graph_checkpoint
             if graph:state['graph_checkpoint']=graph
             head=store.save_context(expected_revision=self._revision,context_id=identity,generation=generation,
@@ -1051,6 +1282,8 @@ class ContextHandlerLinear(ContextHandler):
             self._storage_message_high_water=max([self._storage_message_high_water,*[item.timeline for item in messages]])
             self._storage_archive_high_water=max([self._storage_archive_high_water,*[item.timeline for item in archived]])
             self._persisted_result_ids.update(item.result_id.value for item in results)
+            self._committed_timeline = max(self._committed_timeline, self._round)
+            self._checkpoint_loaded = True
             pointer={'format':'angelus.context','format_version':1,'storage':'sqlite','database':store.database.name,
                 'context_id':head.context_id,'checkpoint_generation':head.checkpoint_generation,
                 'current_summary_id':head.current_summary_id,'last_compaction_id':head.last_compaction_id}

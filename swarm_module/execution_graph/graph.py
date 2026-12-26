@@ -219,6 +219,9 @@ class ExecutionGraph:
         self._user_turns: dict[str, deque[Any]] = {}
         # True only while a scheduler loop can consume injected user turns.
         self._scheduler_active = False
+        # Control registry of the live scheduler loop, used to coordinate
+        # per-invocation local state with queue admission.
+        self._active_control: AgentRunControl | None = None
 
         # Topology mutations are short and independent from Agent execution.
         self._topology_lock = threading.RLock()
@@ -1231,6 +1234,9 @@ class ExecutionGraph:
                 task_id=assignment.id,
                 updated_at=time.time(),
             )
+            # Reset while still holding the topology lock so a stop received
+            # after queue publication applies to the revived invocation.
+            self._reset_control_for_invocation(agent_name)
         self._dynamic_ready.put(agent_name)
         self._emit(
             "graph",
@@ -1579,6 +1585,13 @@ class ExecutionGraph:
     # Execution
     # ------------------------------------------------------------------
 
+    def _reset_control_for_invocation(self, agent_name: str) -> None:
+        """Coordinate fresh local stop state with accepted queue admission."""
+        control = self._active_control
+        reset = getattr(control, "reset_for_new_invocation", None)
+        if callable(reset):
+            reset(agent_name)
+
     def invoke_agent(self, agent_name: str, message: Any) -> bool:
         """Queue one fresh user turn for a concrete Agent in the active run.
 
@@ -1602,6 +1615,9 @@ class ExecutionGraph:
                 return False
             if agent_name not in self.agent_dict or agent_name in self._routing_nodes:
                 raise KeyError(agent_name)
+            # Fresh local stop state belongs to the accepted invocation and
+            # is installed before the turn becomes visible to the scheduler.
+            self._reset_control_for_invocation(agent_name)
             self._user_turns.setdefault(agent_name, deque()).append(message)
             current = self._node_states.get(agent_name)
             queue_event = current is None or current.state not in {"queued", "running"}
@@ -1680,6 +1696,7 @@ class ExecutionGraph:
             if not self.agent_dict:
                 return {}
             self._scheduler_active = True
+            self._active_control = control
         try:
             return self._run_impl(
                 message, max_rounds=max_rounds, control=control,
@@ -1689,6 +1706,7 @@ class ExecutionGraph:
             with self._topology_lock:
                 self._scheduler_active = False
                 self._user_turns.clear()
+                self._active_control = None
 
     def _run_impl(
         self,
@@ -1795,12 +1813,19 @@ class ExecutionGraph:
         running_agents: dict[Future[Any], Agent] = {}
         running_task_ids: dict[Future[Any], str | None] = {}
         running_user_turns: dict[Future[Any], bool] = {}
+        running_controls: dict[Future[Any], AgentRunControl | None] = {}
         routed_out: set[str] = set()
 
         def control_for(agent_name: str) -> AgentRunControl | None:
             """Resolve an Agent-local view while retaining legacy controls."""
             resolver = getattr(control, "for_agent", None)
             return resolver(agent_name) if callable(resolver) else control
+
+        def abandon_queued(agent_name: str) -> None:
+            """Consume the local controller of a queued turn skipped by stop."""
+            dropper = getattr(control, "abandon_queued_invocation", None)
+            if callable(dropper):
+                dropper(agent_name)
 
         def target_stopped(agent_name: str) -> bool:
             """Return whether this concrete Agent was stopped before submit."""
@@ -1896,6 +1921,7 @@ class ExecutionGraph:
                     # A targeted stop closes queued work without submitting it
                     # to the executor and immediately informs the coordinator.
                     if target_stopped(agent_name):
+                        abandon_queued(agent_name)
                         interrupt_assignment(agent_name, task_id)
                         outputs[agent_name] = AgentFailure(
                             agent_name=agent_name,
@@ -1943,21 +1969,32 @@ class ExecutionGraph:
                         str(message),
                     )
 
-                    run_kwargs: dict[str, Any] = {"control": control_for(agent_name)}
+                    agent_control = control_for(agent_name)
+                    begin = getattr(agent_control, "begin_invocation", None)
+                    if callable(begin):
+                        begin()
+                    run_kwargs: dict[str, Any] = {"control": agent_control}
                     if max_rounds is not None:
                         run_kwargs["max_rounds"] = max_rounds
                     # Agent events reach graph hooks via the permanent
                     # ``forward`` relay installed by _attach_agent_events at
                     # registration; no per-submission hook bookkeeping here.
-                    future: Future = executor.submit(
-                        agent_instance.run,
-                        input_message,
-                        **run_kwargs,
-                    )
+                    try:
+                        future: Future = executor.submit(
+                            agent_instance.run,
+                            input_message,
+                            **run_kwargs,
+                        )
+                    except Exception:
+                        end = getattr(agent_control, "end_invocation", None)
+                        if callable(end):
+                            end()
+                        raise
                     running[future] = agent_name
                     running_agents[future] = agent_instance
                     running_task_ids[future] = task_id
                     running_user_turns[future] = browser_turn
+                    running_controls[future] = agent_control
 
                 if not running:
                     # Nothing is running and nothing is left to submit (the
@@ -1991,6 +2028,10 @@ class ExecutionGraph:
                     agent_instance = running_agents.pop(future)
                     task_id = running_task_ids.pop(future, None)
                     browser_turn = running_user_turns.pop(future, False)
+                    finished_control = running_controls.pop(future, None)
+                    end = getattr(finished_control, "end_invocation", None)
+                    if callable(end):
+                        end()
 
                     try:
                         outputs[agent_name] = future.result()

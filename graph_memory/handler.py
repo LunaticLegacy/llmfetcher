@@ -376,6 +376,8 @@ class GraphContextHandler(ContextHandler):
             messages.append(RequestMessage(role="user", content=retrieved_memory))
         messages.extend(self._render_items(last_round, pending_resume=False))
         messages.extend(self._render_items(current_user, pending_resume=False))
+        if self.linear.resume_note:
+            messages.append(RequestMessage(role="user", content=self.linear.resume_note))
         return messages
 
     def block_source_catalog(self) -> tuple[ContextBlockSource, ...]:
@@ -456,6 +458,12 @@ class GraphContextHandler(ContextHandler):
             )
         add_items(last_round, ContextPosition.LAST_ROUND, "graph.last_round")
         add_items(current_user, ContextPosition.CURRENT_INPUT, "graph.current_input")
+        if self.linear.resume_note:
+            add_message(
+                RequestMessage(role="user", content=self.linear.resume_note),
+                ContextPosition.CURRENT_INPUT,
+                "graph.current_input",
+            )
         return blocks
 
     def _render_items(
@@ -570,7 +578,7 @@ class GraphContextHandler(ContextHandler):
         a linear-only handler), the in-memory graph is reset so stale
         long-term data never mixes with the restored session.
         """
-        durable_keys=['_durable','_context_id','_revision','_checkpoint_path','_pending_compaction','_legacy_format','_handler_id','_storage_message_high_water','_storage_archive_high_water']
+        durable_keys=['_durable','_context_id','_revision','_checkpoint_path','_pending_compaction','_legacy_format','_handler_id','_storage_message_high_water','_storage_archive_high_water','_committed_timeline']
         previous_durable={key:getattr(self.linear,key) for key in durable_keys}
         previous_linear = {
             "compress_threshold": self.linear.compress_threshold,
@@ -584,6 +592,12 @@ class GraphContextHandler(ContextHandler):
             "checkpoint_generation": self.linear.checkpoint_generation,
             "graph_checkpoint": self.linear.graph_checkpoint,
             "context_editing": dict(self.linear.context_editing),
+            "pending_resume_context": (
+                dict(self.linear.pending_resume_context)
+                if self.linear.pending_resume_context
+                else None
+            ),
+            "resume_note": self.linear.resume_note,
         }
         self.bind_checkpoint(path)
         loaded = self.linear.load(path)
@@ -623,6 +637,8 @@ class GraphContextHandler(ContextHandler):
             self.linear.checkpoint_generation = previous_linear["checkpoint_generation"]
             self.linear.graph_checkpoint = previous_linear["graph_checkpoint"]
             self.linear.context_editing = previous_linear["context_editing"]
+            self.linear.pending_resume_context = previous_linear["pending_resume_context"]
+            self.linear.resume_note = previous_linear["resume_note"]
             return False
         if not self.linear.graph_checkpoint and not graph_loaded:
             # Old context file written by a linear-only handler: reset the
@@ -634,6 +650,25 @@ class GraphContextHandler(ContextHandler):
             # generation so ``auto`` re-retrieval behaves consistently.
             self._compaction_generation = 1
         return True
+
+    def discard_uncommitted(self) -> None:
+        """Drop transcript and graph-ingest items past the last commit."""
+        self.linear.discard_uncommitted()
+        committed = self.linear._committed_timeline
+        kept: list[ContextItem] = []
+        dropped_results: set[str] = set()
+        for item in self._pending:
+            if item.timeline <= committed:
+                kept.append(item)
+                continue
+            if item.kind == "assistant":
+                for call in item.tool_calls:  # type: ignore[union-attr]
+                    if call.result_id is not None:
+                        dropped_results.add(call.result_id.value)
+        self._pending = kept
+        for result_id in dropped_results:
+            self._pending_results.pop(result_id, None)
+        self._message_count = min(self._message_count, len(kept))
 
     def clear_context(self) -> bool:
         """Clear the session but keep the long-term memory graph."""
