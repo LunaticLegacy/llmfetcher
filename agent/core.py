@@ -28,6 +28,7 @@ from ..llm_types import (
     ToolResultInput,
     RemoteRequestSnapshot,
 )
+from ..tool_name_registry import decode_tool_name
 from ..tool_handler import ToolHandler
 from ..tool_executor import ToolBatchCancelled, ToolExecution, ToolExecutor
 from ..context_handlers import (
@@ -1089,7 +1090,10 @@ class Agent:
                 if isinstance(payload, dict) and isinstance(payload.get("name"), str):
                     arguments = payload.get("arguments", {})
                     call = LLMToolCall(
-                        name=payload["name"],
+                        # Handlers stream the provider wire spelling; this is
+                        # the single place a streamed tool name is decoded, so
+                        # no handler may decode a stream payload itself.
+                        name=decode_tool_name(payload["name"]),
                         arguments=arguments if isinstance(arguments, dict) else {},
                         call_id=str(payload["call_id"]) if payload.get("call_id") else None,
                     )

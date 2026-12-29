@@ -24,6 +24,7 @@ from llmfetcher.context_handlers.linear import ContextHandlerLinear
 from llmfetcher.context_handlers.linear.codec import context_item_to_dict
 from llmfetcher.fetcher_handlers.openai import OpenAIHandler
 from llmfetcher.fetcher_handlers.anthropic import AnthropicHandler
+from llmfetcher.tool_name_registry import decode_tool_name
 
 REF = {'attachment_id': 'img_test', 'media_type': 'image/png', 'detail': 'high'}
 DATA = 'c2VjcmV0LWltYWdl'
@@ -145,12 +146,12 @@ class NativeVisionTests(unittest.TestCase):
         handler = self.handler(AnthropicHandler)
         tools = [Tool('plugin.gzctf.gzctf_login', 'login', ToolSchema(), lambda: None)]
 
-        schemas, internal_to_wire, wire_to_internal = handler.prepare_tools_with_mapping(tools)
+        schemas = handler.prepare_tools(tools)
 
         wire_name = schemas[0]['name']
         self.assertRegex(wire_name, r'^[a-zA-Z0-9_-]+$')
-        self.assertEqual(wire_name, internal_to_wire[tools[0].name])
-        self.assertEqual(tools[0].name, wire_to_internal[wire_name])
+        self.assertEqual('plugin__gzctf__gzctf_login', wire_name)
+        self.assertEqual(tools[0].name, decode_tool_name(wire_name))
 
     def test_checkpoint_and_archive_keep_only_references(self):
         context = self.context()

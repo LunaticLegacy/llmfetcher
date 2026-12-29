@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import cast
 
 from .llm_types import JsonObject, JsonValue, LLMToolCall, Tool, ToolCallable
+from .tool_name_registry import ToolNameRegistry
 
 
 class ToolCallValidationError(ValueError):
@@ -19,6 +20,7 @@ class ToolHandler:
 
     def __init__(self) -> None:
         self.tool_dict: dict[str, Tool] = {}
+        self.tool_names = ToolNameRegistry()
 
     # ------------------------------------------------------------------
     # Registration
@@ -27,12 +29,25 @@ class ToolHandler:
     def add_tool(self, tool: Tool) -> bool:
         """Register a tool.  No-op if a tool with the same name exists.
 
+        The name is validated here, not while a request is in flight: a
+        canonical name whose wire spelling would exceed the provider limit, or
+        that collides with another tool's wire spelling, is rejected while the
+        tool is being registered.
+
+        Args:
+            tool: Tool to register.
+
         Returns:
             ``True`` if the tool was added, ``False`` if a tool with
             the same name was already registered.
+
+        Raises:
+            ValueError: The name cannot be encoded within the provider limit,
+                or another registered tool already owns its wire spelling.
         """
         if tool.name in self.tool_dict:
             return False
+        self.tool_names.register(tool.name)
         self.tool_dict[tool.name] = tool
         return True
 
@@ -45,6 +60,7 @@ class ToolHandler:
         if name not in self.tool_dict:
             return False
         del self.tool_dict[name]
+        self.tool_names.unregister(name)
         return True
 
     # ------------------------------------------------------------------
@@ -86,7 +102,9 @@ class ToolHandler:
         handlers: list[ToolCallable | None] = []
         arguments_list: list[JsonObject] = []
         for tc in calls:
-            tool = self.tool_dict.get(tc.name)
+            # A provider spelling that reaches this point still resolves:
+            # the registry is the one place both spellings meet.
+            tool = self.tool_dict.get(self.tool_names.canonical(tc.name))
             error = _validate_tool_call(tool, tc)
             if tool is not None and error is None:
                 handlers.append(tool.handler)

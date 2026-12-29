@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional, Protocol, Sequence, TypeAlias
 
 from ..llm_types import LLMBackendConfig, LLMOutput
+from ..tool_name_registry import encode_tool_schemas
 from ._tool_schemas import to_openai_tool_schemas
 from .base import JSONValue, JSONObject, ToolDefinition, ToolSchemaDict, LLMBackendHandler
 
@@ -68,8 +69,9 @@ class OpenVINOHandler(LLMBackendHandler):
     ) -> Optional[list[ToolSchemaDict]]:
         """Prepare tools for OpenVINO chat history/template consumption.
         当前的实现采用的仍然是 openai 的 tool schema，这个……可以改。
+        名称在此统一改写为 provider wire 拼写，与消息历史保持一致。
         """
-        return to_openai_tool_schemas(tools)
+        return encode_tool_schemas(to_openai_tool_schemas(tools), nested=True)
 
     def build_chat_history(
         self,
@@ -187,7 +189,15 @@ class OpenVINOHandler(LLMBackendHandler):
             usage=self.normalize_usage(self._read_field(response, "usage", None)),
         )
 
-    def iter_stream_text(self, response, *, output_reasoning: bool) -> Iterable[str]:
+    def iter_stream_text(
+        self,
+        response,
+        *,
+        output_reasoning: bool,
+        usage_capture=None,
+    ) -> Iterable[str]:
+        # ``usage_capture`` exists for the shared handler contract only.
+        _ = usage_capture
         for chunk in response:
             if isinstance(chunk, str):
                 if chunk:

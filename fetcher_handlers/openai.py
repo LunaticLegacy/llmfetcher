@@ -5,6 +5,7 @@ import re
 from typing import Any, Iterable, Mapping, Optional, Sequence, List
 
 from ..llm_types import LLMOutput, LLMToolCall, Tool
+from ..tool_name_registry import decode_tool_name, encode_history_tool_name, encode_tool_name, encode_tool_schemas
 from ._tool_schemas import to_openai_tool_schemas
 from .base import LLMBackendHandler, ToolDefinition, ToolSchemaDict
 from ..multimodal import openai_image_messages, bounded_resolver
@@ -44,7 +45,10 @@ class OpenAIHandler(LLMBackendHandler):
                         "id": call.get("id", ""),
                         "type": "function",
                         "function": {
-                            "name": call.get("name", ""),
+                            # History carries internal names; replay them in
+                            # the same wire spelling as the tool schemas of
+                            # this request.
+                            "name": encode_history_tool_name(str(call.get("name") or "")),
                             "arguments": json.dumps(
                                 call.get("arguments", {}),
                                 ensure_ascii=False,
@@ -100,42 +104,12 @@ class OpenAIHandler(LLMBackendHandler):
         self,
         tools: Optional[Sequence[ToolDefinition]],
     ) -> Optional[list[ToolSchemaDict]]:
-        """Prepare tools for OpenAI-compatible chat-completion APIs."""
-        openai_schema: Optional[list[ToolSchemaDict]] = to_openai_tool_schemas(tools)
-        return openai_schema
+        """Prepare tools for OpenAI-compatible chat-completion APIs.
 
-    @staticmethod
-    def _wire_tool_name(name: str) -> str:
-        if name and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in name):
-            return name
-        encoded = []
-        for ch in name:
-            encoded.append(ch if ch.isascii() and (ch.isalnum() or ch in "_-") else f"__x{ord(ch):x}__")
-        return "".join(encoded) or "tool"
-
-    def prepare_tools_with_mapping(self, tools):
-        schemas = to_openai_tool_schemas(tools)
-        if not schemas:
-            return schemas, {}, {}
-        internal_to_wire: dict[str, str] = {}
-        wire_to_internal: dict[str, str] = {}
-        normalized: list[ToolSchemaDict] = []
-        for schema in schemas:
-            if not isinstance(schema, dict):
-                normalized.append(schema)
-                continue
-            function = schema.get("function")
-            if not isinstance(function, dict) or not isinstance(function.get("name"), str):
-                normalized.append(schema)
-                continue
-            internal = function["name"]
-            wire = self._wire_tool_name(internal)
-            if wire in wire_to_internal and wire_to_internal[wire] != internal:
-                raise ValueError(f"OpenAI tool name collision: {internal} and {wire_to_internal[wire]} -> {wire}")
-            internal_to_wire[internal] = wire
-            wire_to_internal[wire] = internal
-            normalized.append({**schema, "function": {**function, "name": wire}})
-        return normalized, internal_to_wire, wire_to_internal
+        Tool names are translated into their provider wire spelling here, once,
+        at the boundary: the internal registry name never reaches the wire.
+        """
+        return encode_tool_schemas(to_openai_tool_schemas(tools), nested=True)
 
     def _normalize_openai_tool_calls(self, message: object | Mapping[str, Any] | None) -> list[LLMToolCall]:
         raw_calls = self._read_field(message, "tool_calls", None) or []
@@ -147,7 +121,9 @@ class OpenAIHandler(LLMBackendHandler):
                 continue
             calls.append(
                 LLMToolCall(
-                    name=str(name),
+                    # The provider answered in wire spelling; restore the
+                    # internal registry name before it leaves the handler.
+                    name=decode_tool_name(str(name)),
                     arguments=self._parse_arguments(self._read_field(function, "arguments", {})),
                     call_id=self._read_field(raw_call, "id", None),
                     source="openai_native",
@@ -221,7 +197,6 @@ class OpenAIHandler(LLMBackendHandler):
         *,
         output_reasoning: bool,
         usage_capture=None,
-        wire_name_to_internal_name: Optional[dict[str, str]] = None,
     ) -> Iterable[str]:
         in_thinking = False
         streamed_tool_calls: dict[int, dict[str, Any]] = {}
@@ -315,8 +290,11 @@ class OpenAIHandler(LLMBackendHandler):
                 if raw_arguments is None:
                     raw_arguments = "".join(entry["arguments_fragments"]).strip()
                 arguments = self._parse_arguments(raw_arguments)
+                # Keep the wire spelling: the streaming consumer decodes the
+                # payload name exactly once, and a second decode would be
+                # lossy.
                 payload = {
-                    "name": (wire_name_to_internal_name or {}).get(entry["name"], entry["name"]),
+                    "name": entry["name"],
                     "arguments": arguments,
                 }
                 if entry["call_id"]:

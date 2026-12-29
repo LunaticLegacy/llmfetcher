@@ -162,13 +162,11 @@ class LLMBackendHandler(ABC):
 
         Returns:
             Provider-specific schema dictionaries, or `None` when no tools were
-            supplied.
+            supplied.  Implementations translate internal tool names into their
+            provider wire spelling here, exactly once; see
+            ``llmfetcher.tool_name_registry``.
         """
         raise NotImplementedError
-
-    def prepare_tools_with_mapping(self, tools):
-        """Prepare tools plus request-local wire-name mappings."""
-        return self.prepare_tools(tools), {}, {}
 
     def build_chat_history(
         self,

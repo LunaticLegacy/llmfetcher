@@ -615,10 +615,9 @@ class LLMFetcher:
                 for attempt_index in range(attempts):
                     try:
                         self._raise_if_force_stopped(controller)
-                        handler, snapshot, tool_name_map = self._prepare_backend_request(
+                        handler, snapshot = self._prepare_backend_request(
                             backend, messages, temperature, max_tokens, tools, False,
                             thinking_mode=thinking_mode, reasoning_effort=reasoning_effort,
-                            include_tool_name_map=True,
                         )
                         active_handler = handler
                         if on_request is not None:
@@ -635,10 +634,7 @@ class LLMFetcher:
                             reasoning_effort=reasoning_effort,
                         )
                         self._raise_if_force_stopped(controller)
-                        result = handler.normalize_completion_response(raw)
-                        for call in result.tool_calls:
-                            call.name = tool_name_map[1].get(call.name, call.name)
-                        return result
+                        return handler.normalize_completion_response(raw)
                     except Exception as exc:
                         from .events import TracePersistenceError
                         if isinstance(exc, TracePersistenceError): raise
@@ -738,6 +734,7 @@ class LLMFetcher:
         active_handler: LLMBackendHandler | None = None
 
         def abort_active_handler(_request: object) -> None:
+            """ Canceller. """
             if active_handler is not None:
                 active_handler.abort_active_request()
 
@@ -754,18 +751,17 @@ class LLMFetcher:
                 self._raise_if_force_stopped(controller)
                 handler = self._handler_for_backend(backend)
                 active_handler = handler
-                yielded_any = False
+                yielded_any: bool = False
 
                 attempts = self._max_attempts(backend)
                 for attempt_index in range(attempts):
-                    observed=False
-                    attempt_chunks=[]
+                    observed = False
+                    attempt_chunks = []
                     try:
                         self._raise_if_force_stopped(controller)
-                        handler, snapshot, tool_name_map = self._prepare_backend_request(
+                        handler, snapshot = self._prepare_backend_request(
                             backend, messages, temperature, max_tokens, tools, True,
                             thinking_mode=thinking_mode, reasoning_effort=reasoning_effort,
-                            include_tool_name_map=True,
                         )
                         active_handler = handler
                         if on_request is not None:
@@ -787,18 +783,20 @@ class LLMFetcher:
                         for text in handler.iter_stream_text(
                             raw, output_reasoning=output_reasoning,
                             usage_capture=capture,
-                            **({"wire_name_to_internal_name": tool_name_map[1]} if tool_name_map[1] else {}),
                         ):
                             self._raise_if_force_stopped(controller)
                             yielded_any = True
                             if attempt_observer is not None:attempt_chunks.append(text)
                             yield text
-                        raw_usage=capture.raw
-                        normalized=handler.normalize_usage(raw_usage) if raw_usage else None
-                        if usage_sink is not None and normalized is not None:add_usage(usage_sink,normalized)
+                        raw_usage = capture.raw
+                        normalized = handler.normalize_usage(raw_usage) if raw_usage else None
+                        if usage_sink is not None and normalized is not None:
+                            add_usage(usage_sink,normalized)
                         if attempt_observer is not None:
-                            try:attempt_observer.completed("".join(attempt_chunks),normalized)
-                            except Exception as error:raise RequestObservationError('cannot persist request result') from error
+                            try: 
+                                attempt_observer.completed("".join(attempt_chunks), normalized)
+                            except Exception as error:
+                                raise RequestObservationError('cannot persist request result') from error
                         return
                     except BaseException as exc:
                         from .events import TracePersistenceError
@@ -842,8 +840,7 @@ class LLMFetcher:
         *,
         thinking_mode: str = "auto",
         reasoning_effort: str = "auto",
-        include_tool_name_map: bool = False,
-    ) -> tuple[LLMBackendHandler, RemoteRequestSnapshot] | tuple[LLMBackendHandler, RemoteRequestSnapshot, tuple[dict[str, str], dict[str, str]]]:
+    ) -> tuple[LLMBackendHandler, RemoteRequestSnapshot]:
         """Prepare one backend's tool schemas and safe request snapshot.
 
         Args:
@@ -853,20 +850,15 @@ class LLMFetcher:
             max_tokens: Completion-token cap selected for the request.
             tools: Optional model-visible tools requiring provider preparation.
             stream: Whether this request would use provider streaming.
-            include_tool_name_map: When true, also return the request-local
-                internal-to-wire and wire-to-internal Tool-name maps.
 
         Returns:
-            Prepared backend handler and its credential-free request snapshot,
-            plus the Tool-name maps when ``include_tool_name_map`` is set.
+            Prepared backend handler and its credential-free request snapshot.
         """
         handler = self._handler_for_backend(backend)
-        prepare_with_mapping = getattr(handler, "prepare_tools_with_mapping", None)
-        if callable(prepare_with_mapping):
-            provider_tools, internal_to_wire, wire_name_to_internal_name = prepare_with_mapping(tools)
-        else:
-            provider_tools = handler.prepare_tools(tools)
-            internal_to_wire, wire_name_to_internal_name = {}, {}
+        # Handlers own the internal -> wire tool-name translation themselves
+        # (llmfetcher.tool_name_registry), so no request-local name mapping
+        # travels with the prepared request.
+        provider_tools = handler.prepare_tools(tools)
         images = [ref for message in messages for ref in message.get('images', [])]
         # Provider support is an explicit allow-list, never a capability
         # guess: unsupported backends must reject image input rather than
@@ -889,8 +881,6 @@ class LLMFetcher:
             thinking_mode=thinking_mode,
             reasoning_effort=reasoning_effort,
         )
-        if include_tool_name_map:
-            return handler, snapshot, (internal_to_wire, wire_name_to_internal_name)
         return handler, snapshot
 
     @staticmethod

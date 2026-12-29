@@ -9,6 +9,7 @@ from typing import Iterable, Mapping, Optional, Sequence
 
 from ..context_handlers.placement import RESUME_PROMPT
 from ..llm_types import LLMOutput, LLMToolCall, TokenUsage
+from ..tool_name_registry import decode_tool_name, encode_history_tool_name, encode_tool_name, encode_tool_schemas
 from ._tool_schemas import to_anthropic_tool_schemas
 from .base import _UsageLike, JSONValue, LLMBackendConfig, LLMBackendHandler, ToolDefinition, ToolSchemaDict
 
@@ -65,7 +66,8 @@ class AnthropicHandler(LLMBackendHandler):
                 flush_tool_results()
                 blocks = [{'type': 'text', 'text': content}] if content else []
                 blocks.extend({'type': 'tool_use', 'id': call['id'],
-                               'name': call['name'], 'input': call.get('arguments', {})}
+                               'name': encode_history_tool_name(str(call.get('name') or '')),
+                               'input': call.get('arguments', {})}
                               for call in msg['tool_calls'])
                 anthropic_messages.append({'role': 'assistant', 'content': blocks})
             else:
@@ -86,37 +88,12 @@ class AnthropicHandler(LLMBackendHandler):
         self,
         tools: Optional[Sequence[ToolDefinition]],
     ) -> Optional[list[ToolSchemaDict]]:
-        """Prepare tools for Anthropic's `input_schema` tool format."""
-        return to_anthropic_tool_schemas(tools)
+        """Prepare tools for Anthropic's `input_schema` tool format.
 
-    @staticmethod
-    def _wire_tool_name(name: str) -> str:
-        if name and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in name):
-            return name
-        encoded = []
-        for ch in name:
-            encoded.append(ch if ch.isascii() and (ch.isalnum() or ch in "_-") else f"__x{ord(ch):x}__")
-        return "".join(encoded) or "tool"
-
-    def prepare_tools_with_mapping(self, tools):
-        schemas = to_anthropic_tool_schemas(tools)
-        if not schemas:
-            return schemas, {}, {}
-        internal_to_wire: dict[str, str] = {}
-        wire_to_internal: dict[str, str] = {}
-        normalized: list[ToolSchemaDict] = []
-        for schema in schemas:
-            if not isinstance(schema, dict) or not isinstance(schema.get("name"), str):
-                normalized.append(schema)
-                continue
-            internal = schema["name"]
-            wire = self._wire_tool_name(internal)
-            if wire in wire_to_internal and wire_to_internal[wire] != internal:
-                raise ValueError(f"Anthropic tool name collision: {internal} and {wire_to_internal[wire]} -> {wire}")
-            internal_to_wire[internal] = wire
-            wire_to_internal[wire] = internal
-            normalized.append({**schema, "name": wire})
-        return normalized, internal_to_wire, wire_to_internal
+        Tool names are translated into their provider wire spelling here, once,
+        at the boundary.
+        """
+        return encode_tool_schemas(to_anthropic_tool_schemas(tools))
 
     def _normalize_anthropic_blocks(
         self,
@@ -141,7 +118,8 @@ class AnthropicHandler(LLMBackendHandler):
                     continue
                 tool_calls.append(
                     LLMToolCall(
-                        name=str(name),
+                        # Wire spelling in, registry name out.
+                        name=decode_tool_name(str(name)),
                         arguments=self._parse_arguments(self._read_field(block, "input", {})),
                         call_id=self._read_field(block, "id", None),
                         source="anthropic",
@@ -247,7 +225,6 @@ class AnthropicHandler(LLMBackendHandler):
         *,
         output_reasoning: bool,
         usage_capture=None,
-        wire_name_to_internal_name: Optional[dict[str, str]] = None,
     ) -> Iterable[str]:
         in_thinking = False
         streamed_tool_calls: dict[int, dict[str, object | None]] = {}
@@ -414,8 +391,10 @@ class AnthropicHandler(LLMBackendHandler):
                     arguments = parsed if isinstance(parsed, dict) else {}
                 elif not isinstance(raw_arguments, dict):
                     arguments = {}
+                # Keep the wire spelling: the streaming consumer decodes the
+                # payload name exactly once.
                 payload = {
-                    "name": (wire_name_to_internal_name or {}).get(name, name),
+                    "name": name,
                     "arguments": arguments,
                 }
                 call_id = entry.get("call_id")

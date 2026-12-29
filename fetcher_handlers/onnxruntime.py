@@ -48,6 +48,7 @@ def _ensure_cuda_runtime() -> bool:
     return loaded
 
 from ..llm_types import LLMBackendConfig, LLMOutput, LLMToolCall, TokenUsage
+from ..tool_name_registry import decode_tool_name, encode_history_tool_names, encode_tool_schemas
 from ._tool_schemas import to_openai_tool_schemas
 from .base import LLMBackendHandler, ToolDefinition, ToolSchemaDict
 
@@ -75,7 +76,9 @@ def _parse_xml_tool_calls(text: str) -> list[_ParsedToolCall]:
             continue
         if not isinstance(data, dict):
             continue
-        name = str(data.get("name") or data.get("tool") or "")
+        # The model copies the wire spelling it saw in the rendered prompt,
+        # so the emitted name is decoded once here.
+        name = decode_tool_name(str(data.get("name") or data.get("tool") or ""))
         if not name:
             continue
         arguments = data.get("arguments", {})
@@ -261,7 +264,7 @@ class OnnxRuntimeGenAIHandler(LLMBackendHandler):
         self,
         tools: Optional[Sequence[ToolDefinition]],
     ) -> Optional[list[ToolSchemaDict]]:
-        return to_openai_tool_schemas(tools)
+        return encode_tool_schemas(to_openai_tool_schemas(tools), nested=True)
 
     # ── Chat history ────────────────────────────────────────────────────
 
@@ -272,10 +275,15 @@ class OnnxRuntimeGenAIHandler(LLMBackendHandler):
         thinking_mode: str = "auto",
         reasoning_effort: str = "auto",
     ) -> list[dict[str, str]]:
-        """Return messages as-is; the tokenizer's built-in chat template
-        handles the formatting during ``tokenizer.encode_chat()``."""
+        """Return the messages with wire-spelled tool names.
+
+        The tokenizer's built-in chat template handles the formatting during
+        ``tokenizer.encode_chat()``, but the history must name tools exactly
+        like the tool schemas rendered into the same prompt, so the names go
+        through the codec first.
+        """
         _ = tools  # onnxruntime-genai does not inject tools into chat history
-        return messages
+        return encode_history_tool_names(messages)
 
     # ── Generation config ───────────────────────────────────────────────
 
@@ -435,7 +443,16 @@ class OnnxRuntimeGenAIHandler(LLMBackendHandler):
             usage=self.normalize_usage(self._read_field(response, "usage", None)),
         )
 
-    def iter_stream_text(self, response, *, output_reasoning: bool) -> Iterable[str]:
+    def iter_stream_text(
+        self,
+        response,
+        *,
+        output_reasoning: bool,
+        usage_capture=None,
+    ) -> Iterable[str]:
+        # ``usage_capture`` exists for the shared handler contract; the local
+        # generator reports no usage payloads.
+        _ = usage_capture
         for chunk in response:
             if isinstance(chunk, str):
                 if chunk:

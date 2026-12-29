@@ -6,6 +6,7 @@ import json
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..llm_types import LLMOutput, LLMToolCall
+from ..tool_name_registry import decode_tool_name, encode_history_tool_name, encode_tool_name
 from ._tool_schemas import to_openai_tool_schemas
 from .base import LLMBackendHandler, ToolDefinition, ToolSchemaDict
 
@@ -61,7 +62,9 @@ class CodexHandler(LLMBackendHandler):
                     items.append({
                         "type": "function_call",
                         "call_id": str(call.get("id", call.get("call_id", ""))),
-                        "name": str(call.get("name", "")),
+                        # History carries internal names; replay them in the
+                        # same wire spelling as the tool schemas.
+                        "name": encode_history_tool_name(str(call.get("name") or "")),
                         "arguments": json.dumps(call.get("arguments", {}), ensure_ascii=False),
                     })
                 continue
@@ -80,7 +83,7 @@ class CodexHandler(LLMBackendHandler):
                 continue
             converted.append({
                 "type": "function",
-                "name": function.get("name", "tool"),
+                "name": encode_tool_name(str(function.get("name", "tool"))),
                 "description": function.get("description", ""),
                 "parameters": function.get("parameters", {"type": "object", "properties": {}}),
             })
@@ -117,7 +120,7 @@ class CodexHandler(LLMBackendHandler):
             if self._field(item, "type") != "function_call":
                 continue
             calls.append(LLMToolCall(
-                name=str(self._field(item, "name", "")),
+                name=decode_tool_name(str(self._field(item, "name", ""))),
                 arguments=self._parse_arguments(self._field(item, "arguments", {})),
                 call_id=self._field(item, "call_id", None),
                 source="codex_responses",
@@ -150,5 +153,6 @@ class CodexHandler(LLMBackendHandler):
                 usage_capture.merge(self._usage_to_dict(self._field(response_obj, "usage", None)))
         for call in calls.values():
             if call["name"]:
+                # Wire spelling only; the streaming consumer decodes once.
                 payload = {"name": call["name"], "arguments": self._parse_arguments("".join(call["args"]))}
                 yield "\n<tool_call>\n" + json.dumps(payload, ensure_ascii=False) + "\n</tool_call>\n"
