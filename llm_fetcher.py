@@ -44,6 +44,7 @@ from .llm_types import (
 )
 
 from .usage_ledger import add_usage
+from .multimodal import ImageResolver
 
 from .fetcher_handlers import (
     ToolDefinition,
@@ -196,7 +197,7 @@ class LLMFetcher:
         self,
         backends: Optional[Sequence[LLMBackendConfig]] = None,
         default_backend: Optional[str] = None,
-        image_resolver=None,
+        image_resolver: ImageResolver | None = None,
     ) -> None:
         """Initialise the multi-backend dispatcher.
 
@@ -223,7 +224,7 @@ class LLMFetcher:
                 "At least one LLMBackendConfig is required."
             )
 
-        self.image_resolver = image_resolver
+        self.image_resolver: ImageResolver | None = image_resolver
         self.backends: Dict[str, LLMBackendConfig] = {}
         self.backend_order: List[str] = []
         self.handlers: Dict[str, LLMBackendHandler] = {}
