@@ -58,12 +58,11 @@ def checkpoint_lock(path: str | Path) -> PooledLock:
 
     Returns:
         A handle for the key's reentrant lock.  The handle proxies the
-        underlying ``threading.RLock`` -- including ``_is_owned``,
-        ``_release_save`` and ``_acquire_restore``, which
-        :func:`_backoff_outside_lock` uses to wait with the lock released -- and
-        pins its pool entry only while a thread holds or awaits it, so a cached
-        handle never keeps an entry alive and eviction can never leave two locks
-        in use for one checkpoint.
+        underlying ``threading.RLock`` and pins its pool entry only while a
+        thread holds or awaits it, so a cached handle never keeps an entry alive
+        and eviction can never leave two locks in use for one checkpoint.  The
+        lock is never released between the files of one checkpoint commit; see
+        :func:`_backoff`.
     """
     return _CHECKPOINT_LOCKS.borrow(checkpoint_lock_key(path))
 
@@ -72,29 +71,23 @@ _REPLACE_ATTEMPTS = 5
 _REPLACE_DELAY = 0.05
 
 
-def _backoff_outside_lock(lock: "PooledLock | None", delay: float) -> None:
-    """Wait ``delay`` seconds with ``lock`` released, then re-acquire it.
+def _backoff(delay: float) -> None:
+    """Wait ``delay`` seconds before the next rename attempt.
 
-    Only the backoff wait leaves the checkpoint lock: every rename attempt
-    still runs while the caller holds it, so a reader can never observe a
-    half-published checkpoint. A thread that does not own ``lock`` has no
-    lock-internal sleep to avoid and simply waits.
+    The wait deliberately keeps the checkpoint lock held. Releasing it -- even
+    through ``PooledLock._release_save``, which drops every reentrant level of
+    the key's mutex at once -- splits the checkpoint commit in half: a graph
+    checkpoint writes an immutable graph generation, commits the database head
+    and only then publishes the pointer that references it, so a window in the
+    middle lets a second writer commit a newer generation, and the resumed
+    rename then publishes the older pointer over the newer one. The bounded
+    sleep (~0.75s in total) is the price of keeping that commit atomic.
 
     Args:
-        lock: The checkpoint lock handle the caller holds, or ``None`` when
-            the caller owns no checkpoint lock at all.
         delay: Seconds to wait before the next rename attempt.
     """
-    if delay <= 0:
-        return
-    if lock is None or not lock._is_owned():
+    if delay > 0:
         time.sleep(delay)
-        return
-    state = lock._release_save()
-    try:
-        time.sleep(delay)
-    finally:
-        lock._acquire_restore(state)
 
 
 def replace_checkpoint(
@@ -112,16 +105,19 @@ def replace_checkpoint(
     last denial, so a persistent failure still reaches ``last_save_error``
     instead of being reported as success.
 
-    The retry never sleeps while the checkpoint lock is held: callers that own
-    ``checkpoint_lock(target)`` pass it as ``lock`` and the backoff wait runs
-    with that lock released. Every rename attempt itself still happens under
-    the lock, so publication remains mutually exclusive with readers.
+    The rename is the commit point of a checkpoint that can span several files,
+    so the bounded retry waits while the caller still holds
+    ``checkpoint_lock(target)`` instead of releasing it; see :func:`_backoff`
+    for why the wait must not open a window. Every attempt and every wait
+    therefore runs under the lock, so publication stays mutually exclusive with
+    readers and with other writers.
 
     Args:
         temporary: Fully written and fsynced temporary file.
         target: Destination checkpoint path.
         lock: The ``checkpoint_lock`` instance this thread currently holds for
-            ``target``, when there is one.
+            ``target``, when there is one. It is accepted so the commit path
+            states its ownership explicitly; it is never released here.
 
     Raises:
         PermissionError: When every attempt was denied.
@@ -134,7 +130,7 @@ def replace_checkpoint(
         except PermissionError:
             if attempt + 1 == _REPLACE_ATTEMPTS:
                 raise
-            _backoff_outside_lock(lock, delay)
+            _backoff(delay)
             delay *= 2
 
 
