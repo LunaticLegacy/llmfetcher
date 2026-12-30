@@ -1,9 +1,9 @@
 # swarm_module/LOCK_RELATION.md
 
 - 父文档：[../LOCK_RELATION.md](../LOCK_RELATION.md)
-- 范围：`llmfetcher/swarm_module/`；状态 **updated**（v3 同步，静态阅读 + 逐条行号复核；未运行代码、未采样线程）。
-- 本轮核对修订（v3）：工作树 HEAD `7232830` + 未提交改动。本轮 `swarm_module/execution_graph/graph.py` **只改 `_SAVE_LOCKS` 家族**（`_SAVE_LOCKS` 由模块级 dict 换成 `llmfetcher/lock_pool.py` 的 `LockPool`，旧 `_SAVE_LOCKS_GUARD` 删除，`_save_lock` 改为 `borrow` 句柄）；此外在 81 新增 1 行 import（`from ...lock_pool import LockPool, PooledLock`）、池块净增 4 行 → `graph.py` **全文件行号整体 +5**。本文件所有 `graph.py` 行号已按 +5 重新核定：46 处 `with self._topology_lock:`、21 个 `self._emit(` 调用点（含 1402）、`graph.py:232,236,240,1859,1988,2042` 逐一复核一致（observed）。`swarm_module/task_bus.py` **本轮未改动**（`task_bus.py:124` 不变），其条目行号与结论保持。唯一随外部文件改动更新的引用是 `graph_memory/graph_store.py` 的 fsync 行（548 → 549；该文件本轮因新增 import 整体 +1）。
-- 测试（仅记录，不作为本文件的证据来源）：协调者报告子模块 `cd llmfetcher && pytest tests` → 164 passed；本 agent 未复跑，也未据此推断无死锁。
+- 范围：`llmfetcher/swarm_module/`；状态 **updated**（v4 同步，静态阅读 + 逐条行号复核；未运行代码、未采样线程）。
+- 本轮核对修订（v4）：工作树 HEAD `5c760dc`（本轮三个提交 `a1ca267`、`a1df811`、`5c760dc`）。**`swarm_module/` 本轮无代码改动**：`execution_graph/graph.py`、`task_bus.py` 与 v3 逐条一致，本文件 46 处 `with self._topology_lock:`（288…2256）、21 个 `self._emit(` 调用点（含 1402）、`graph.py:119,122-138,232,236,240,361-365,600,1782,1859,1988,2021-2025,2042`、`task_bus.py:124` 已重新逐条核对，结论与行号均未变（observed）。唯一变化来自 `llmfetcher/lock_pool.py`：`5c760dc` 引入私有哨兵 `_MISSING`（79-82），该文件 **≥79 的行号整体 +6**，本文件所有 `lock_pool.py` 引用已按 +6 更新（`_prune` 现 190-205，`if victim is _MISSING` 202-203）；哨兵改动不改变 pin / 淘汰 / 超限语义（`lock_pool.py:190-205`）。`graph_memory/graph_store.py:549`（fsync）仍有效（该文件本轮未改动）。
+- 测试（仅记录，不作为本文件的证据来源）：协调者报告子模块 `cd llmfetcher && pytest tests` → 164 passed；本轮（v4）未复跑任何测试，也未据此推断无死锁。
 - 不纳入：`llmfetcher/tests/`。
 
 ## 清单
@@ -12,7 +12,7 @@
 |---|---|---|---|---|---|
 | `llmfetcher.swarm.graph.topology` | `execution_graph/graph.py:232` | RLock | 每 ExecutionGraph | 图生命周期 | observed |
 | `llmfetcher.swarm.graph.hooks` | `execution_graph/graph.py:236` | Lock | 每 ExecutionGraph | 图生命周期 | observed |
-| `llmfetcher.swarm.graph.save` | `execution_graph/graph.py:119`（`_SAVE_LOCKS` = `LockPool("execution_graph.save_locks")`）+ `_save_lock(destination)`（122-138） | **`PooledLock` 句柄**，底层每键一把 `RLock`（`lock_pool.py:85`）；v2 的 `_SAVE_LOCKS_GUARD` 已删除 | 按目标文件 `Path.resolve()`（138） | 进程生命周期；**空闲条目按 LRU 淘汰**（上限默认 256，`lock_pool.py:52`；环境变量 `LLMFETCHER_LOCK_POOL_LIMIT`，`lock_pool.py:55`），持有或等待中（`pins > 0`）的条目不淘汰 | observed |
+| `llmfetcher.swarm.graph.save` | `execution_graph/graph.py:119`（`_SAVE_LOCKS` = `LockPool("execution_graph.save_locks")`）+ `_save_lock(destination)`（122-138） | **`PooledLock` 句柄**，底层每键一把 `RLock`（`lock_pool.py:91`）；v2 的 `_SAVE_LOCKS_GUARD` 已删除 | 按目标文件 `Path.resolve()`（138） | 进程生命周期；**空闲条目按 LRU 淘汰**（上限默认 256，`lock_pool.py:52`；环境变量 `LLMFETCHER_LOCK_POOL_LIMIT`，`lock_pool.py:55`），持有或等待中（`pins > 0`）的条目不淘汰 | observed |
 | `llmfetcher.swarm.graph.shutdown` | `execution_graph/graph.py:240` | Event | 每 ExecutionGraph | 图生命周期；`shutdown()` 置位（600），运行前 clear（1782） | observed |
 | `llmfetcher.swarm.graph.executor` | `execution_graph/graph.py:1859,1988,2042` | `ThreadPoolExecutor` + `Future` | 每 `run()` 一次 | 单次运行 | observed |
 | `llmfetcher.swarm.taskBus` | `task_bus.py:124` | `threading.Condition`（自带一把 RLock） | 每 TaskBus（每图一个） | 图生命周期 | observed |
@@ -31,7 +31,7 @@
 ### `llmfetcher.swarm.graph.save`
 - `save()`（347-366；落盘段 359-366）在 `with _save_lock(destination):`（361-365）内写临时文件（363-364）再替换（365，`Path.replace` 原子替换）→ 持锁做文件 I/O。`to_snapshot` 在 360、**在锁外**。
 - 键为 `destination.resolve()`（138）；不同会话若保存到同一路径共享同一把互斥锁。
-- 池化（v3）：`_SAVE_LOCKS`（119）= `LockPool("execution_graph.save_locks")`，注释 116-118 声明「空闲目标按 LRU 淘汰；持有或等待中的目标不淘汰，因此一个快照文件不会被两把不同的锁替换」；`_save_lock`（122-138）只做 `_SAVE_LOCKS.borrow(destination.resolve())`。锁身份是「(池, 键)」而非句柄对象：每次 `_save_lock` 调用得到**新** `PooledLock` 句柄（`lock_pool.py:134-145`），同一键的多个句柄共享池里同一条目；`__enter__` 先 pin 再等锁（`lock_pool.py:235-237`），`__exit__` 先释锁再 unpin（341-351）→ 持有或等待期间 `pins > 0`，`_prune` 只淘汰 `pins == 0` 的条目（184-199）（observed 代码结构 / inferred 互斥结论，未做运行期验证）。上限不是硬上界：全部条目都在用或等待时 `_prune` 直接返回（196-197）。
+- 池化（v3）：`_SAVE_LOCKS`（119）= `LockPool("execution_graph.save_locks")`，注释 116-118 声明「空闲目标按 LRU 淘汰；持有或等待中的目标不淘汰，因此一个快照文件不会被两把不同的锁替换」；`_save_lock`（122-138）只做 `_SAVE_LOCKS.borrow(destination.resolve())`。锁身份是「(池, 键)」而非句柄对象：每次 `_save_lock` 调用得到**新** `PooledLock` 句柄（`lock_pool.py:140-151`），同一键的多个句柄共享池里同一条目；`__enter__` 先 pin 再等锁（`lock_pool.py:241-243`），`__exit__` 先释锁再 unpin（347-357）→ 持有或等待期间 `pins > 0`，`_prune` 只淘汰 `pins == 0` 的条目（190-205）（observed 代码结构 / inferred 互斥结论，未做运行期验证）。上限不是硬上界：全部条目都在用或等待时 `_prune` 直接返回（202-203）。
 
 ### `llmfetcher.swarm.graph.executor`
 - `run()`（1679）内 `with ThreadPoolExecutor(...)`（1859-1861），`executor.submit`（1988），`future.result()`（2042）等待单个 Agent 完成。
@@ -48,7 +48,7 @@
 |---|---|---|---|---|---|
 | `llmfetcher.swarm.graph.hooks` | （无嵌套）callback → 外力锁 | `angelus.*` | 钩子在释放 `_hooks_lock` 后同步执行 | `graph.py:626-634` | observed（根文档） |
 | `llmfetcher.swarm.graph.executor` | wait-for | Agent 池线程 | `future.result()`（2042，缩进 20）在拓扑锁外；`wait(...)`（2021-2025）同样在锁外 | `graph.py:2042` | observed |
-| `llmfetcher.swarm.graph.save` | acquire-while-held（释放/重入路径） | `llmfetcher.lockPool.guard` | 同池（`execution_graph.save_locks`）、同线程；守卫是 `RLock`（`lock_pool.py:110`）。`release()` 后 `_unpin` 取守卫（`lock_pool.py:349-351`）；同键重入时 `_pin`（235）也在仍持有该键互斥锁时取守卫。反向未见 → 跨边界权威记录在 [../LOCK_RELATION.md](../LOCK_RELATION.md) | `lock_pool.py:147-199,341-351`；`swarm_module/execution_graph/graph.py:138` | observed |
+| `llmfetcher.swarm.graph.save` | acquire-while-held（释放/重入路径） | `llmfetcher.lockPool.guard` | 同池（`execution_graph.save_locks`）、同线程；守卫是 `RLock`（`lock_pool.py:116`）。`release()` 后 `_unpin` 取守卫（`lock_pool.py:355-357`）；同键重入时 `_pin`（241）也在仍持有该键互斥锁时取守卫。反向未见 → 跨边界权威记录在 [../LOCK_RELATION.md](../LOCK_RELATION.md) | `lock_pool.py:153-205,347-357`；`swarm_module/execution_graph/graph.py:138` | observed |
 | `llmfetcher.swarm.taskBus` | condition-wait | 任务完成/超时 | `wait(remaining)` 释放锁后等待，`notify_all()` 唤醒 | `task_bus.py:410,183,269,296,340` | observed |
 | `llmfetcher.swarm.graph.topology` | reentrant acquire | 自身 | 同函数内嵌套 `with self._topology_lock:`（多处） | `graph.py` 多处 | observed（RLock 可重入） |
 
@@ -56,13 +56,13 @@
 
 - （已结清）`future.result()`（2042）不在拓扑锁内，故「持图锁等待任意 Agent 整轮」不成立（observed，静态缩进核对；建议后续以运行期断言护栏长期验证）。
 - （沿用 observed）`self._emit("graph", agent_name, "dynamic:remove_agent", ...)`（`graph.py:1402`）位于 `with self._topology_lock:` 块内（1383-1403），见「临界区与锁粒度」与根文档跨子域表。
-- 保存锁池（v3）：`_SAVE_LOCKS` 已改为有界池（`lock_pool.py:184-199` 淘汰 `pins == 0` 的 LRU 条目）→ v2 记录的「`_save_lock` 池无淘汰（按目标路径增长）」结论**作废**；仍成立的两条边界：(a) 上限默认 256（`lock_pool.py:52`，可用 `LLMFETCHER_LOCK_POOL_LIMIT` 覆盖，55；模块导入时读一次，107），(b) **上限不是硬上界**——全部条目都在用或等待时 `_prune` 直接返回（196-197）。条目数与真实淘汰频次未测。
-- 池化副作用（observed）：`_save_lock` 每次返回新句柄，不能用句柄 `is` 比较锁身份；本文件范围内未见此类比较。若有人绕过句柄、直接对 `current_lock()`（`lock_pool.py:273-286`）返回的 `RLock` 加锁，该条目 `pins == 0` 可被淘汰 → 同一目标出现两把互斥锁（未见这种用法，unresolved 未来风险）。
+- 保存锁池（v3）：`_SAVE_LOCKS` 已改为有界池（`lock_pool.py:190-205` 淘汰 `pins == 0` 的 LRU 条目）→ v2 记录的「`_save_lock` 池无淘汰（按目标路径增长）」结论**作废**；仍成立的两条边界：(a) 上限默认 256（`lock_pool.py:52`，可用 `LLMFETCHER_LOCK_POOL_LIMIT` 覆盖，55；模块导入时读一次，113），(b) **上限不是硬上界**——全部条目都在用或等待时 `_prune` 直接返回（202-203）。条目数与真实淘汰频次未测。
+- 池化副作用（observed）：`_save_lock` 每次返回新句柄，不能用句柄 `is` 比较锁身份；本文件范围内未见此类比较。若有人绕过句柄、直接对 `current_lock()`（`lock_pool.py:279-292`）返回的 `RLock` 加锁，该条目 `pins == 0` 可被淘汰 → 同一目标出现两把互斥锁（未见这种用法，unresolved 未来风险）。
 - `_hooks_lock` 只在复制时短暂持有；钩子执行不在锁内（observed）。
 
 ## 临界区与锁粒度
 
-- 本轮（v3 同步）对象：`swarm_module/execution_graph/graph.py`（仅 `_SAVE_LOCKS` 家族 + 行号整体 +5）与 `llmfetcher/lock_pool.py`（池设施）；为判定拓扑锁的嵌套，另取 angelus 侧 `agent_control.py` 作为外部边界证据（该文件本轮未改动）。`swarm_module/task_bus.py` 未改动，只复核行号。
+- 本轮（v4 同步）对象：`swarm_module/` 无代码改动，只做行号与结论复核；唯一需要跟随更新的是 `llmfetcher/lock_pool.py`（`_MISSING` 哨兵，≥79 行 +6）。v3 的改动对象是 `execution_graph/graph.py`（仅 `_SAVE_LOCKS` 家族 + 行号整体 +5）与 `lock_pool.py`（池设施）。为判定拓扑锁的嵌套，外部边界证据仍取 angelus 侧 `agent_control.py`（未改动）。
 - 方法：静态阅读 + 按缩进计算的 `with` 块范围（未运行代码、未采样线程、未做线程转储）。跨度写作「`with` 起始行-块末行」。
 - **不作运行时结论**：不给出实例数、持锁时长或吞吐，也不声称无死锁。
 - 「粒度评估」三档：紧凑 / 偏大（锁内含 CPU 重活或 O(n) 拷贝）/ 含阻塞风险（锁内有 I/O、等待、sleep 或 join）。
@@ -71,7 +71,7 @@
 |---|---|---|---|---|---|---|
 | `llmfetcher.swarm.graph.topology` | `agent_dict`、`_successors`/`_predecessors`、`_mappers`/`_routers`/`_router_scopes`、`_routing_nodes`、`_node_states`（`execution_graph/graph.py:218`）、`_identities`（219）、`_task_by_agent`/`_task_by_id`（216-217）、`_user_turns`（224）、`_scheduler_active`（226） | 46 处：288, 492, 510, 537, 573, 601, 681, 715, 748, 787, 815, 867, 967, 999, 1017, 1066, 1126, 1138, 1201, 1363, 1383, 1415, 1445, 1467, 1484, 1560, 1618, 1638, 1652, 1669, 1700, 1711, 1773, 1786, 1872, 1895, 1936, 1958, 2010, 2086, 2122, 2134, 2150, 2159, 2166, 2256 | 逐块跨度见下（最长 288-340 与 1201-1244） | **无**文件 I/O、网络、sleep、`Event.wait`、`Thread.join`、`future.result()`；但有 12 处嵌套取 `llmfetcher.swarm.taskBus` 条件锁、1 处（1402）锁内调 `_emit`、1 处（1913）锁内调用户 mapper | 中等（多数 1-20 行，少数 28-52 行） | observed |
 | `llmfetcher.swarm.graph.hooks` | `self.hooks` 列表（`execution_graph/graph.py:237`） | 469, 482, 626 | 469-470, 482-487, 626-627 | 无 | 紧凑（复制元组后立即释放，钩子调用在锁外） | observed |
-| `llmfetcher.swarm.graph.save` | 每目标路径的「临时文件 + 原子替换」序列化（池 `execution_graph/graph.py:119`，`_save_lock` 122-138） | 138（`borrow`，不取锁；池守卫 `lock_pool.py:148-159`）, 361 | `lock_pool.py` 148-159 / 162-170；`execution_graph/graph.py` 361-365 | **有**：`mkdir`（362）、`write_text(json.dumps(...))`（364）、`replace`（365）；**没有** `fsync` | **偏大**（写盘在锁内），可缩小 | observed |
+| `llmfetcher.swarm.graph.save` | 每目标路径的「临时文件 + 原子替换」序列化（池 `execution_graph/graph.py:119`，`_save_lock` 122-138） | 138（`borrow`，不取锁；池守卫 `lock_pool.py:154-165`）, 361 | `lock_pool.py` 154-165 / 168-176；`execution_graph/graph.py` 361-365 | **有**：`mkdir`（362）、`write_text(json.dumps(...))`（364）、`replace`（365）；**没有** `fsync` | **偏大**（写盘在锁内），可缩小 | observed |
 | `llmfetcher.swarm.graph.shutdown` | `Event`（`execution_graph/graph.py:240`），无互斥临界区 | 600（`set`）；观察点 1862, 1891, 2017；复位 1782 | 无 `with` 块（单行原子调用） | 无（2021-2025 的 `wait(..., timeout=0.5)` 是 `concurrent.futures.wait`，且在所有锁之外） | 紧凑 | observed |
 | `llmfetcher.swarm.graph.executor` | 线程池与 `Future` 表（1859 池；1988 `submit`；2042 `result`） | 1859, 1988, 2042 | 池上下文 `with ThreadPoolExecutor(...)`（1859-1861）覆盖到 2204（`run` 的 `return` 在 2205） | `wait(timeout=0.5, FIRST_COMPLETED)`（2021-2025）与 `future.result()`（2042）均在**所有锁之外**；退出池上下文时 `__exit__` 会 `shutdown(wait=True)`（inferred，标准库语义） | 不持互斥锁 | observed（位置）/ inferred（`__exit__` 语义） |
 | `llmfetcher.swarm.taskBus` | `_assignments`（`task_bus.py:125`）、`_task_states`（126）、`_reports`（127）、`_inboxes`（128） | 178, 199, 245, 290, 324, 354, 379, 405, 425, 440, 455, 546 | 178-183, 199-206, 245-270, 290-297, 324-340, 354-356, 379-381, 405-411, 425-429, 440-441, 455-466, 546-554 | **有**：`self._condition.wait(remaining)`（410，`Condition.wait` 先释放底层锁再等、唤醒后重取）；`notify_all()`（183, 269, 296, 340）不阻塞 | 多数紧凑；`submit_report`（245-270）与 `to_snapshot`（455-466）中等 | observed |
@@ -111,10 +111,10 @@
 ### `llmfetcher.swarm.graph.save`
 
 - 受保护状态 / 不变量：每目标路径的替换串行（`_SAVE_LOCKS` 119、`_save_lock` 122-138，键为 `Path.resolve()` 138）。注释 116-118 说明理由：Windows 上同一目标的两个 `os.replace` 会争抢报 access denied，语义是 last-writer-wins。
-- 获取点与跨度（列全）：池守卫 `lock_pool.py:148-159`（pin，块内只有条目查建与 `_prune`；`destination.resolve()` 在 `execution_graph/graph.py:138` 的 `borrow` 参数里，不进任何临界区）、`execution_graph/graph.py:361-365`（`save` 的写盘块）。
+- 获取点与跨度（列全）：池守卫 `lock_pool.py:154-165`（pin，块内只有条目查建与 `_prune`；`destination.resolve()` 在 `execution_graph/graph.py:138` 的 `borrow` 参数里，不进任何临界区）、`execution_graph/graph.py:361-365`（`save` 的写盘块）。
 - 锁内 I/O 或阻塞：**有**：362 `destination.parent.mkdir(parents=True, exist_ok=True)`、364 `temporary.write_text(json.dumps(snapshot.to_json(), ...))`（全量序列化 + 写文件）、365 `temporary.replace(destination)`。**没有** `fsync`（对比 `graph_memory/graph_store.py:549`、`context_handlers/linear/handler.py:1069` 与 `context_handlers/retrieved.py:87` 都显式 fsync；前者行号随本轮 `graph_memory/graph_store.py` 的 +1 从 548 移至 549）（observed）。
-- 异常与取消路径：`with` 保障释放（`PooledLock.__enter__`/`__exit__`，`lock_pool.py:234-245`；`__enter__` 内 `acquire` 失败会先 `_unpin` 再上抛，238-240）；块内无 `try/finally`，异常时临时文件 `<name>.<uuid>.tmp`（363）不会被清理，会残留（observed 结构 / inferred 后果）。`to_snapshot` 在 360、**在锁外**，所以拓扑锁不与保存锁嵌套（observed）。
-- 嵌套获取：业务上无（块内不取其它业务锁）；唯一附带获取是句柄 `__enter__` 里的池守卫（`lock_pool.py:148-159`，叶子），方向为 `llmfetcher.swarm.graph.save → llmfetcher.lockPool.guard`，见「本地边」与根文档 [../LOCK_RELATION.md](../LOCK_RELATION.md)。
+- 异常与取消路径：`with` 保障释放（`PooledLock.__enter__`/`__exit__`，`lock_pool.py:240-251`；`__enter__` 内 `acquire` 失败会先 `_unpin` 再上抛，244-246）；块内无 `try/finally`，异常时临时文件 `<name>.<uuid>.tmp`（363）不会被清理，会残留（observed 结构 / inferred 后果）。`to_snapshot` 在 360、**在锁外**，所以拓扑锁不与保存锁嵌套（observed）。
+- 嵌套获取：业务上无（块内不取其它业务锁）；唯一附带获取是句柄 `__enter__` 里的池守卫（`lock_pool.py:154-165`，叶子），方向为 `llmfetcher.swarm.graph.save → llmfetcher.lockPool.guard`，见「本地边」与根文档 [../LOCK_RELATION.md](../LOCK_RELATION.md)。
 - 粒度评估：**偏大**——全量 `json.dumps(snapshot.to_json())` 与写临时文件都在按目标的锁内，而真正需要串行的只有 365 的 `replace`。
 - 建议（proposed）：锁只覆盖 365 的 `replace`，把 362-364 移到锁外（临时文件名已用 uuid4 保证唯一，363）。等价性——不同写者的临时文件互不冲突，`os.replace` 本身原子；**风险**——同一目标并发保存时「谁最后落盘」改为取决于 `replace` 竞速，而不再是「谁先取锁」；若调用方依赖后者，需保留现状或给写者编号。另建议补 `fsync`（属持久性，不是粒度）。
 
