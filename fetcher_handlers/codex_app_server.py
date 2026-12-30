@@ -48,11 +48,19 @@ class CodexAppServerHandler(LLMBackendHandler):
         self._socket: Any = None
         self._thread_id: str | None = None
         self._next_id = 1
+        # State lock: guards only ``_socket``/``_thread_id``/``_next_id`` and
+        # the response accumulators. It is never held across socket I/O, so a
+        # control thread calling ``close()`` cannot block on a slow ``recv``.
         self._lock = threading.RLock()
+        # Protocol lock: one JSON-RPC id exchange (send a request, receive up
+        # to the matching id) must not interleave on the shared socket. It is
+        # released before a streamed delta is yielded to the caller.
+        self._exchange_lock = threading.RLock()
 
     def _connect(self) -> Any:
-        if self._socket is not None:
-            return self._socket
+        with self._lock:
+            if self._socket is not None:
+                return self._socket
         try:
             from websockets.sync.client import connect
         except ImportError as exc:  # pragma: no cover - dependency packaging guard
@@ -61,7 +69,7 @@ class CodexAppServerHandler(LLMBackendHandler):
         if self.backend.api_key:
             headers = {"Authorization": f"Bearer {self.backend.api_key}"}
         try:
-            self._socket = connect(
+            socket = connect(
                 str(self.backend.api_url),
                 additional_headers=headers,
                 open_timeout=self.backend.timeout,
@@ -69,6 +77,8 @@ class CodexAppServerHandler(LLMBackendHandler):
             )
         except Exception as exc:
             raise CodexAppServerError(f"Unable to connect to Codex App Server: {exc}") from exc
+        with self._lock:
+            self._socket = socket
         try:
             self._request("initialize", {
                 "clientInfo": {
@@ -81,17 +91,25 @@ class CodexAppServerHandler(LLMBackendHandler):
         except Exception:
             self.close()
             raise
-        return self._socket
+        return socket
 
     def _id(self) -> int:
-        value = self._next_id
-        self._next_id += 1
+        with self._lock:
+            value = self._next_id
+            self._next_id += 1
         return value
 
-    def _send(self, message: Mapping[str, Any]) -> None:
-        if self._socket is None:
+    def _connected_socket(self) -> Any:
+        """Return the live socket without holding the state lock for the I/O."""
+        with self._lock:
+            socket = self._socket
+        if socket is None:
             raise CodexAppServerError("Codex App Server is not connected.")
-        self._socket.send(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
+        return socket
+
+    def _send(self, message: Mapping[str, Any]) -> None:
+        socket = self._connected_socket()
+        socket.send(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
 
     def _request(self, method: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
         request_id = self._id()
@@ -112,12 +130,11 @@ class CodexAppServerHandler(LLMBackendHandler):
         self._send({"method": method, "params": dict(params)})
 
     def _recv(self) -> Mapping[str, Any]:
-        if self._socket is None:
-            raise CodexAppServerError("Codex App Server is not connected.")
+        socket = self._connected_socket()
         try:
-            raw = self._socket.recv(timeout=self.backend.timeout)
+            raw = socket.recv(timeout=self.backend.timeout)
         except TypeError:
-            raw = self._socket.recv()
+            raw = socket.recv()
         except Exception as exc:
             raise CodexAppServerError(f"Codex App Server receive failed: {exc}") from exc
         try:
@@ -148,8 +165,9 @@ class CodexAppServerHandler(LLMBackendHandler):
         return ""
 
     def _ensure_thread(self, messages: Sequence[Mapping[str, Any]]) -> None:
-        if self._thread_id:
-            return
+        with self._lock:
+            if self._thread_id:
+                return
         params: dict[str, Any] = {"model": self.backend.model}
         extra = self.backend.extra or {}
         for key in ("cwd", "approvalPolicy", "sandbox", "personality", "developerInstructions"):
@@ -167,7 +185,8 @@ class CodexAppServerHandler(LLMBackendHandler):
         thread = result.get("thread")
         if not isinstance(thread, Mapping) or not isinstance(thread.get("id"), str):
             raise CodexAppServerError("Codex App Server did not return a thread id.")
-        self._thread_id = thread["id"]
+        with self._lock:
+            self._thread_id = thread["id"]
 
     @staticmethod
     def _latest_user_input(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
@@ -181,48 +200,90 @@ class CodexAppServerHandler(LLMBackendHandler):
     def create_completion(self, *, messages, temperature: float, max_tokens: int, stream: bool,
                           tools=None, thinking_mode: str = "auto", reasoning_effort: str = "auto"):
         del temperature, max_tokens, stream, tools, thinking_mode, reasoning_effort
-        with self._lock:
+        # The handshake and ``turn/start`` form one id exchange on the shared
+        # socket, so the protocol lock serializes them; the state lock is only
+        # taken for single field reads and writes inside that exchange.
+        with self._exchange_lock:
             socket = self._connect()
             self._ensure_thread(messages)
             request_id = self._id()
+            with self._lock:
+                thread_id = self._thread_id
             params: dict[str, Any] = {
-                "threadId": self._thread_id,
+                "threadId": thread_id,
                 "input": self._latest_user_input(messages),
             }
             self._send({"method": "turn/start", "id": request_id, "params": params})
-            return CodexAppServerResponse(self, socket, request_id)
+        return CodexAppServerResponse(self, socket, request_id)
 
     def _consume(self, response: CodexAppServerResponse) -> Iterable[str]:
-        with self._lock:
-            while not response.completed:
+        """Stream one turn's text deltas.
+
+        The state lock is held only while a message is folded into
+        ``response``. ``recv`` and the ``yield`` to the caller both run
+        outside every lock, so consumer code never executes while a lock is
+        held and a control thread calling ``close()`` is never blocked.
+        """
+        while True:
+            with self._lock:
+                if response.completed:
+                    return
+            chunk: str | None = None
+            with self._exchange_lock:
                 message = self._recv()
-                response.events.append(message)
-                if message.get("id") == response.request_id and "error" in message:
-                    raise CodexAppServerError("Codex App Server rejected turn/start.")
-                if message.get("id") is not None and message.get("id") != response.request_id:
+                with self._lock:
+                    response.events.append(message)
+                    if message.get("id") == response.request_id and "error" in message:
+                        raise CodexAppServerError("Codex App Server rejected turn/start.")
+                    foreign = (
+                        message.get("id") is not None
+                        and message.get("id") != response.request_id
+                    )
+                    if not foreign:
+                        chunk = self._apply_turn_message(response, message)
+                if foreign:
                     self._handle_server_request(message)
                     continue
-                method = message.get("method")
-                params = message.get("params")
-                params = params if isinstance(params, Mapping) else {}
-                if method in {"item/agentMessage/delta", "item/agent_message/delta"}:
-                    delta = params.get("delta") or params.get("text")
-                    if isinstance(delta, str) and delta:
-                        response.text += delta
-                        response.saw_text_delta = True
-                        yield delta
-                elif method in {"item/completed", "item/agentMessage/completed", "item/agent_message/completed"}:
-                    item = params.get("item")
-                    if not response.saw_text_delta:
-                        response.text += self._text_from_item(item)
-                elif method == "turn/completed":
-                    turn = params.get("turn")
-                    if isinstance(turn, Mapping) and isinstance(turn.get("usage"), Mapping):
-                        response.usage = turn["usage"]
-                    response.completed = True
-                # The immediate response to turn/start only acknowledges the
-                # request. Completion is signalled by turn/completed.
-            return
+            if chunk:
+                yield chunk
+
+    def _apply_turn_message(
+        self,
+        response: CodexAppServerResponse,
+        message: Mapping[str, Any],
+    ) -> str | None:
+        """Fold one turn message into *response*; return the delta to emit.
+
+        Args:
+            response: Response accumulator owned by this turn.
+            message: One decoded App Server message that is not a foreign
+                server-initiated request.
+
+        Returns:
+            The text delta to yield to the caller, or ``None`` when the
+            message carries no new text.
+        """
+        method = message.get("method")
+        params = message.get("params")
+        params = params if isinstance(params, Mapping) else {}
+        if method in {"item/agentMessage/delta", "item/agent_message/delta"}:
+            delta = params.get("delta") or params.get("text")
+            if isinstance(delta, str) and delta:
+                response.text += delta
+                response.saw_text_delta = True
+                return delta
+        elif method in {"item/completed", "item/agentMessage/completed", "item/agent_message/completed"}:
+            item = params.get("item")
+            if not response.saw_text_delta:
+                response.text += self._text_from_item(item)
+        elif method == "turn/completed":
+            turn = params.get("turn")
+            if isinstance(turn, Mapping) and isinstance(turn.get("usage"), Mapping):
+                response.usage = turn["usage"]
+            response.completed = True
+        # The immediate response to turn/start only acknowledges the request.
+        # Completion is signalled by turn/completed.
+        return None
 
     def normalize_completion_response(self, response) -> LLMOutput:
         if not isinstance(response, CodexAppServerResponse):
@@ -248,8 +309,12 @@ class CodexAppServerHandler(LLMBackendHandler):
             usage_capture.merge(response.usage)
 
     def close(self) -> None:
-        socket, self._socket = self._socket, None
-        self._thread_id = None
+        # Taking the state lock keeps this from racing the field writers in
+        # ``_recv``/``_send``/``_ensure_thread``; the socket close itself runs
+        # outside the lock because it may wait on the peer.
+        with self._lock:
+            socket, self._socket = self._socket, None
+            self._thread_id = None
         if socket is not None:
             try:
                 socket.close()

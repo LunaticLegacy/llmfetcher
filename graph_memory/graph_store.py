@@ -23,6 +23,7 @@ from typing import Any, Iterable, Optional
 
 from .models import CommunitySummary, EntityNode, GraphMemoryState, RelationEdge
 from ..context_handlers.base import replace_checkpoint
+from ..lock_pool import PooledLock
 
 # ---------------------------------------------------------------------------
 # Normalization
@@ -517,8 +518,16 @@ class GraphStore:
     def from_dict(self, data: dict[str, Any]) -> None:
         self.from_state(GraphMemoryState.from_dict(data))
 
-    def save(self, path: str | Path) -> bool:
-        """Serialize the graph to JSON. Returns True on success."""
+    def save(self, path: str | Path, *, lock: "PooledLock | None" = None) -> bool:
+        """Serialize the graph to JSON. Returns True on success.
+
+        Args:
+            path: Destination graph generation file.
+            lock: The ``checkpoint_lock`` this thread already holds for the
+                owning context checkpoint, when the caller owns one. It is
+                forwarded to :func:`replace_checkpoint` so the rename backoff
+                wait never sleeps inside that lock.
+        """
         if not path:
             return False
         try:
@@ -538,7 +547,7 @@ class GraphStore:
                     temp_file.write(serialized)
                     temp_file.flush()
                     os.fsync(temp_file.fileno())
-                replace_checkpoint(temp_path, target)
+                replace_checkpoint(temp_path, target, lock=lock)
             except OSError:
                 if temp_path is not None:
                     try:

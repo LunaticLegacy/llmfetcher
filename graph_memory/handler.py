@@ -530,10 +530,11 @@ class GraphContextHandler(ContextHandler):
         """
         self.bind_checkpoint(path)
         target = Path(path)
-        with checkpoint_lock(target):
-            return self._save_locked(target)
+        lock = checkpoint_lock(target)
+        with lock:
+            return self._save_locked(target, lock=lock)
 
-    def _save_locked(self, target: Path) -> bool:
+    def _save_locked(self, target: Path, *, lock: Any = None) -> bool:
         self._flush_pending()
         generation = uuid.uuid4().hex
         graph_name = f"{target.name}{self.graph_save_suffix}.{generation}"
@@ -541,7 +542,7 @@ class GraphContextHandler(ContextHandler):
         # The immutable graph is durable before the primary context commits
         # its reference, making the primary atomic replacement the pair's
         # transaction boundary.
-        if not self.store.save(graph_path):
+        if not self.store.save(graph_path, lock=lock):
             return False
         committed = self.linear.save(
             target,
