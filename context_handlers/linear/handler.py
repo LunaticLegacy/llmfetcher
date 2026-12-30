@@ -1067,7 +1067,7 @@ class ContextHandlerLinear(ContextHandler):
                     temp_file.write(serialized)
                     temp_file.flush()
                     os.fsync(temp_file.fileno())
-                replace_checkpoint(temp_path, target)
+                replace_checkpoint(temp_path, target, lock=checkpoint_lock(target))
             except OSError:
                 if temp_path is not None:
                     try:
@@ -1292,7 +1292,7 @@ class ContextHandlerLinear(ContextHandler):
                 target.parent.mkdir(parents=True,exist_ok=True)
                 with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=target.parent,delete=False) as handle:
                     temp_path=Path(handle.name);json.dump(pointer,handle,ensure_ascii=False,indent=2);handle.flush();os.fsync(handle.fileno())
-                replace_checkpoint(temp_path,target);self.last_mirror_error=None
+                replace_checkpoint(temp_path,target,lock=checkpoint_lock(target));self.last_mirror_error=None
             except OSError as error:
                 if temp_path:temp_path.unlink(missing_ok=True)
                 self.last_mirror_error=error

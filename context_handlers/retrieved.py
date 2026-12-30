@@ -12,7 +12,6 @@ import json
 import os
 import re
 import tempfile
-import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -20,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from ..lock_pool import LockPool, PooledLock
 from ..llm_types import (
     AssistantContextItem,
     AssistantTurnInput,
@@ -56,15 +56,24 @@ class _RenderedMessage:
     tool_calls: tuple[tuple[str, tuple[ImageReference, ...]], ...]
 
 
-_INDEX_LOCKS: dict[Path, threading.RLock] = {}
-_INDEX_LOCKS_GUARD = threading.Lock()
+# Bounded pool of per-index locks.  An idle index path is evicted once the
+# pool exceeds its limit; a path whose lock is held or awaited never is, so one
+# INDEX.md is never rewritten under two different locks.
+_INDEX_LOCKS = LockPool("context_handlers.index_locks")
 
 
-def _index_lock(path: Path) -> threading.RLock:
-    """Return the process-local lock protecting one archive INDEX.md."""
-    key = path.resolve()
-    with _INDEX_LOCKS_GUARD:
-        return _INDEX_LOCKS.setdefault(key, threading.RLock())
+def _index_lock(path: Path) -> PooledLock:
+    """Return the handle for the process-local lock of one archive INDEX.md.
+
+    Args:
+        path: Archive index document; the resolved path is the pool key.
+
+    Returns:
+        A handle that resolves the path's shared reentrant lock on every
+        ``with`` and pins its pool entry only while a thread holds or awaits
+        it.
+    """
+    return _INDEX_LOCKS.borrow(path.resolve())
 
 
 def _write_text_atomic(path: Path, text: str) -> None:

@@ -2,10 +2,10 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Sequence, TYPE_CHECKING
 from pathlib import Path
 import os
-import threading
 import time
 
 from ..llm_types import AssistantTurnInput, RequestMessage, TokenUsage, ToolResultInput
+from ..lock_pool import LockPool, PooledLock
 from ..multimodal import UserMessage
 from .composer import (
     ContextBlock,
@@ -25,26 +25,84 @@ if TYPE_CHECKING:
     from ..graph_memory.projection import ContextGraphProjection
 
 
-_CHECKPOINT_LOCKS: dict[str, threading.RLock] = {}
-_CHECKPOINT_LOCKS_GUARD = threading.Lock()
+# Bounded pool of per-checkpoint writer locks.  An idle checkpoint path is
+# evicted once the pool exceeds its limit; a path whose lock is held or awaited
+# never is, so one database can never be written under two different locks.
+_CHECKPOINT_LOCKS = LockPool("context_handlers.checkpoint_locks")
 
 
-def checkpoint_lock(path: str | Path) -> threading.RLock:
-    """Return the process-local lock shared by all writers of one checkpoint."""
-    key = str(Path(path).resolve())
-    with _CHECKPOINT_LOCKS_GUARD:
-        lock = _CHECKPOINT_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _CHECKPOINT_LOCKS[key] = lock
-        return lock
+def checkpoint_lock_key(path: str | Path) -> str:
+    """Return the canonical pool key shared by every writer of one checkpoint.
+
+    The key is the resolved path, so ``context.json``, ``./context.json`` and
+    any symlink to the same database all name the same lock. Without this
+    normalization one database could be guarded by two different RLocks and
+    the process-local writer serialization would silently stop working while
+    only ``BEGIN IMMEDIATE`` remained.
+
+    Args:
+        path: Path of a checkpoint pointer or of its SQLite sidecar.
+
+    Returns:
+        The resolved path string used as the ``_CHECKPOINT_LOCKS`` key.
+    """
+    return str(Path(path).resolve())
+
+
+def checkpoint_lock(path: str | Path) -> PooledLock:
+    """Return the handle for the process-local lock of one checkpoint's writers.
+
+    Args:
+        path: Checkpoint pointer or its SQLite sidecar; the resolved path is the
+            pool key, so every spelling of one database shares one lock.
+
+    Returns:
+        A handle for the key's reentrant lock.  The handle proxies the
+        underlying ``threading.RLock`` -- including ``_is_owned``,
+        ``_release_save`` and ``_acquire_restore``, which
+        :func:`_backoff_outside_lock` uses to wait with the lock released -- and
+        pins its pool entry only while a thread holds or awaits it, so a cached
+        handle never keeps an entry alive and eviction can never leave two locks
+        in use for one checkpoint.
+    """
+    return _CHECKPOINT_LOCKS.borrow(checkpoint_lock_key(path))
 
 
 _REPLACE_ATTEMPTS = 5
 _REPLACE_DELAY = 0.05
 
 
-def replace_checkpoint(temporary: str | Path, target: str | Path) -> None:
+def _backoff_outside_lock(lock: "PooledLock | None", delay: float) -> None:
+    """Wait ``delay`` seconds with ``lock`` released, then re-acquire it.
+
+    Only the backoff wait leaves the checkpoint lock: every rename attempt
+    still runs while the caller holds it, so a reader can never observe a
+    half-published checkpoint. A thread that does not own ``lock`` has no
+    lock-internal sleep to avoid and simply waits.
+
+    Args:
+        lock: The checkpoint lock handle the caller holds, or ``None`` when
+            the caller owns no checkpoint lock at all.
+        delay: Seconds to wait before the next rename attempt.
+    """
+    if delay <= 0:
+        return
+    if lock is None or not lock._is_owned():
+        time.sleep(delay)
+        return
+    state = lock._release_save()
+    try:
+        time.sleep(delay)
+    finally:
+        lock._acquire_restore(state)
+
+
+def replace_checkpoint(
+    temporary: str | Path,
+    target: str | Path,
+    *,
+    lock: "PooledLock | None" = None,
+) -> None:
     """Publish ``temporary`` as ``target``, absorbing a transient Windows denial.
 
     Windows refuses a rename onto a destination that any handle still holds
@@ -53,6 +111,17 @@ def replace_checkpoint(temporary: str | Path, target: str | Path) -> None:
     few milliseconds. Rename with a bounded, growing retry and re-raise the
     last denial, so a persistent failure still reaches ``last_save_error``
     instead of being reported as success.
+
+    The retry never sleeps while the checkpoint lock is held: callers that own
+    ``checkpoint_lock(target)`` pass it as ``lock`` and the backoff wait runs
+    with that lock released. Every rename attempt itself still happens under
+    the lock, so publication remains mutually exclusive with readers.
+
+    Args:
+        temporary: Fully written and fsynced temporary file.
+        target: Destination checkpoint path.
+        lock: The ``checkpoint_lock`` instance this thread currently holds for
+            ``target``, when there is one.
 
     Raises:
         PermissionError: When every attempt was denied.
@@ -65,7 +134,7 @@ def replace_checkpoint(temporary: str | Path, target: str | Path) -> None:
         except PermissionError:
             if attempt + 1 == _REPLACE_ATTEMPTS:
                 raise
-            time.sleep(delay)
+            _backoff_outside_lock(lock, delay)
             delay *= 2
 
 

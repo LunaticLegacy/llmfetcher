@@ -13,6 +13,13 @@ from uuid import uuid4
 from .base import checkpoint_lock
 
 
+# Cross-process write budget, in milliseconds. Routine transcript writes give
+# up quickly; provisioning and reconciliation run while a whole compaction
+# sweep may still hold the SQLite write lock, so they keep the long budget.
+CONTEXT_WRITE_BUSY_TIMEOUT_MS = 5000
+CONTEXT_ARCHIVE_BUSY_TIMEOUT_MS = 30000
+
+
 CONTEXT_SCHEMA = """
 BEGIN IMMEDIATE;
 -- Durable context schema. Fresh databases only; never run as a legacy migration.
@@ -208,22 +215,56 @@ class DurableContextStore:
         return store
 
     @contextmanager
-    def connection(self, *, write=False) -> Iterator[sqlite3.Connection]:
+    def connection(self, *, write=False, busy_timeout=CONTEXT_ARCHIVE_BUSY_TIMEOUT_MS) -> Iterator[sqlite3.Connection]:
+        """Open one connection with the pragmas every reader or writer shares.
+
+        Args:
+            write: Open a read-write connection instead of a ``mode=ro`` one.
+            busy_timeout: Cross-process wait budget in milliseconds. Routine
+                writes pass ``CONTEXT_WRITE_BUSY_TIMEOUT_MS``; provisioning and
+                reconciliation keep ``CONTEXT_ARCHIVE_BUSY_TIMEOUT_MS``.
+        """
+        budget=max(0,int(busy_timeout))
         if write:
-            connection=sqlite3.connect(self.database,timeout=30,isolation_level=None)
+            connection=sqlite3.connect(self.database,timeout=budget/1000,isolation_level=None)
         else:
-            connection=sqlite3.connect(self.database.resolve().as_uri()+'?mode=ro',uri=True,timeout=30,isolation_level=None)
+            connection=sqlite3.connect(self.database.resolve().as_uri()+'?mode=ro',uri=True,timeout=budget/1000,isolation_level=None)
         connection.row_factory=sqlite3.Row
         try:
             connection.execute('PRAGMA foreign_keys=ON')
-            connection.execute('PRAGMA busy_timeout=30000')
+            connection.execute(f'PRAGMA busy_timeout={budget}')
             if write:connection.execute('PRAGMA synchronous=FULL')
             yield connection
         finally:connection.close()
 
+    @contextmanager
+    def _write_transaction(self, *, busy_timeout=CONTEXT_WRITE_BUSY_TIMEOUT_MS) -> Iterator[sqlite3.Connection]:
+        """Enter the single durable writer path every mutation shares.
+
+        The process-local ``checkpoint_lock`` and the cross-process SQLite
+        write lock therefore always cover the same read-modify-write region,
+        acquired in that order: lock, then ``BEGIN IMMEDIATE``. The
+        transaction commits when the block completes and rolls back on any
+        exception.
+
+        Args:
+            busy_timeout: Cross-process wait budget for ``BEGIN IMMEDIATE``.
+        """
+        with checkpoint_lock(self.database),self.connection(write=True,busy_timeout=busy_timeout) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            try:
+                yield connection
+            except BaseException:
+                connection.rollback();raise
+            connection.commit()
+
     def initialize(self):
+        # Schema provisioning is the one write entry that cannot use
+        # ``_write_transaction``: it sets ``journal_mode=WAL`` and then runs
+        # the schema script, which carries its own BEGIN IMMEDIATE ... COMMIT.
+        # It still takes ``checkpoint_lock`` so it never races a writer.
         self.database.parent.mkdir(parents=True,exist_ok=True)
-        with checkpoint_lock(self.database),self.connection(write=True) as connection:
+        with checkpoint_lock(self.database),self.connection(write=True,busy_timeout=CONTEXT_ARCHIVE_BUSY_TIMEOUT_MS) as connection:
             tables={row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if tables:
                 if 'context_state' not in tables or connection.execute('PRAGMA user_version').fetchone()[0]!=1:
@@ -290,8 +331,7 @@ class DurableContextStore:
     def save_context(self, *, expected_revision, context_id, generation, handler_id, round, threshold,
                      summary, messages, archive, results, handler_state, compaction_id=None, replace_active=False, new_compaction=None):
         self.initialize()
-        with checkpoint_lock(self.database),self.connection(write=True) as connection:
-            connection.execute('BEGIN IMMEDIATE')
+        with self._write_transaction() as connection:
             try:
                 exists=connection.execute('SELECT 1 FROM context_state').fetchone()
                 head=self._head(connection) if exists else None
@@ -343,71 +383,53 @@ class DurableContextStore:
 
     def begin_compaction(self, plan, boundary, execution_id=None, trigger='manual', expected_revision=None):
         identity=uuid4().hex
-        with self.connection(write=True) as connection:
-            connection.execute('BEGIN IMMEDIATE')
-            try:
-                head=self._head(connection)
-                if expected_revision is not None and head.revision!=expected_revision:raise ContextConflictError('compaction source changed')
-                connection.execute('INSERT INTO compactions(compaction_id,execution_id,handler_id,trigger_kind,round,status,base_revision,base_checkpoint_generation,base_summary_id,plan_json,boundary_json,started_at) VALUES(:compaction_id,:execution_id,:handler_id,:trigger_kind,:round,:status,:base_revision,:base_checkpoint_generation,:base_summary_id,:plan_json,:boundary_json,:started_at)', {'compaction_id': identity, 'execution_id': execution_id, 'handler_id': head.handler_id, 'trigger_kind': trigger, 'round': plan['round'], 'status': 'started', 'base_revision': head.revision, 'base_checkpoint_generation': head.checkpoint_generation, 'base_summary_id': head.current_summary_id, 'plan_json': _json(plan), 'boundary_json': _json(boundary), 'started_at': time.time()})
-                connection.commit();return identity
-            except BaseException:connection.rollback();raise
+        with self._write_transaction() as connection:
+            head=self._head(connection)
+            if expected_revision is not None and head.revision!=expected_revision:raise ContextConflictError('compaction source changed')
+            connection.execute('INSERT INTO compactions(compaction_id,execution_id,handler_id,trigger_kind,round,status,base_revision,base_checkpoint_generation,base_summary_id,plan_json,boundary_json,started_at) VALUES(:compaction_id,:execution_id,:handler_id,:trigger_kind,:round,:status,:base_revision,:base_checkpoint_generation,:base_summary_id,:plan_json,:boundary_json,:started_at)', {'compaction_id': identity, 'execution_id': execution_id, 'handler_id': head.handler_id, 'trigger_kind': trigger, 'round': plan['round'], 'status': 'started', 'base_revision': head.revision, 'base_checkpoint_generation': head.checkpoint_generation, 'base_summary_id': head.current_summary_id, 'plan_json': _json(plan), 'boundary_json': _json(boundary), 'started_at': time.time()})
+            return identity
 
     def begin_attempt(self, identity, request, backend, *, logical=False):
         attempt=uuid4().hex
-        with self.connection(write=True) as connection:
-            connection.execute('BEGIN IMMEDIATE')
-            try:
-                row=connection.execute('SELECT status FROM compactions WHERE compaction_id=:identity', {'identity': identity}).fetchone()
-                if row is None or row[0]!='started':raise ValueError('compaction is not started')
-                ordinal=connection.execute('SELECT COALESCE(MAX(ordinal),0)+1 FROM compaction_attempts WHERE compaction_id=:identity', {'identity': identity}).fetchone()[0]
-                connection.execute('INSERT INTO compaction_attempts(attempt_id,compaction_id,ordinal,status,provider,backend_name,model,request_json,started_at) VALUES(:attempt_id,:compaction_id,:ordinal,:status,:provider,:backend_name,:model,:request_json,:started_at)', {'attempt_id': attempt, 'compaction_id': identity, 'ordinal': ordinal, 'status': 'started', 'provider': backend.provider, 'backend_name': backend.name, 'model': request.model, 'request_json': _json({**request.to_dict(), **({'_observation': 'logical_fetch'} if logical else {})}), 'started_at': time.time()})
-                connection.commit();return attempt
-            except BaseException:connection.rollback();raise
+        with self._write_transaction() as connection:
+            row=connection.execute('SELECT status FROM compactions WHERE compaction_id=:identity', {'identity': identity}).fetchone()
+            if row is None or row[0]!='started':raise ValueError('compaction is not started')
+            ordinal=connection.execute('SELECT COALESCE(MAX(ordinal),0)+1 FROM compaction_attempts WHERE compaction_id=:identity', {'identity': identity}).fetchone()[0]
+            connection.execute('INSERT INTO compaction_attempts(attempt_id,compaction_id,ordinal,status,provider,backend_name,model,request_json,started_at) VALUES(:attempt_id,:compaction_id,:ordinal,:status,:provider,:backend_name,:model,:request_json,:started_at)', {'attempt_id': attempt, 'compaction_id': identity, 'ordinal': ordinal, 'status': 'started', 'provider': backend.provider, 'backend_name': backend.name, 'model': request.model, 'request_json': _json({**request.to_dict(), **({'_observation': 'logical_fetch'} if logical else {})}), 'started_at': time.time()})
+            return attempt
 
     def finish_attempt(self, identity, *, raw_response=None, usage=None, error=None, status=None):
-        with self.connection(write=True) as connection:
-            connection.execute('BEGIN IMMEDIATE')
-            try:
-                row=connection.execute('SELECT status,started_at FROM compaction_attempts WHERE attempt_id=:identity', {'identity': identity}).fetchone()
-                if row is None:raise ValueError('unknown compaction attempt')
-                if row[0]!='started':connection.rollback();return
-                now=time.time()
-                connection.execute('UPDATE compaction_attempts SET status=:status,raw_response=:raw_response,usage_json=:usage_json,error_json=:error_json,finished_at=:finished_at,duration_ms=:duration_ms WHERE attempt_id=:attempt_id', {'status': status or ('failed' if error else 'succeeded'), 'raw_response': raw_response, 'usage_json': _json(usage) if usage is not None else None, 'error_json': _json(error) if error else None, 'finished_at': now, 'duration_ms': (now - row[1]) * 1000, 'attempt_id': identity})
-                connection.commit()
-            except BaseException:connection.rollback();raise
+        with self._write_transaction() as connection:
+            row=connection.execute('SELECT status,started_at FROM compaction_attempts WHERE attempt_id=:identity', {'identity': identity}).fetchone()
+            if row is None:raise ValueError('unknown compaction attempt')
+            if row[0]!='started':connection.rollback();return
+            now=time.time()
+            connection.execute('UPDATE compaction_attempts SET status=:status,raw_response=:raw_response,usage_json=:usage_json,error_json=:error_json,finished_at=:finished_at,duration_ms=:duration_ms WHERE attempt_id=:attempt_id', {'status': status or ('failed' if error else 'succeeded'), 'raw_response': raw_response, 'usage_json': _json(usage) if usage is not None else None, 'error_json': _json(error) if error else None, 'finished_at': now, 'duration_ms': (now - row[1]) * 1000, 'attempt_id': identity})
 
     def generated(self, identity, attempt, summary):
-        with self.connection(write=True) as connection:
-            connection.execute('BEGIN IMMEDIATE')
-            try:
-                row=connection.execute('SELECT status,compaction_id FROM compaction_attempts WHERE attempt_id=:attempt', {'attempt': attempt}).fetchone()
-                if row is None or row[0]!='succeeded' or row[1]!=identity:raise ValueError('summary attempt mismatch')
-                existing=connection.execute('SELECT status,output_summary_id,output_attempt_id FROM compactions WHERE compaction_id=:identity',{'identity':identity}).fetchone()
-                if existing is not None and existing['status'] in {'generated','committed'}:
-                    if existing['output_summary_id']!=summary['item_id'] or existing['output_attempt_id']!=attempt:raise ValueError('compaction output is immutable')
-                    if self._summary(connection,summary['item_id'])!=summary:raise ValueError('summary is immutable')
-                    connection.rollback();return
-                self._put_summary(connection,summary,'compaction')
-                changed=connection.execute("UPDATE compactions SET status='generated',output_summary_id=:output_summary_id,output_attempt_id=:output_attempt_id,generated_at=:generated_at WHERE compaction_id=:compaction_id AND status='started'", {'output_summary_id': summary['item_id'], 'output_attempt_id': attempt, 'generated_at': time.time(), 'compaction_id': identity}).rowcount
-                if changed!=1:raise ValueError('compaction is not started')
-                connection.commit()
-            except BaseException:connection.rollback();raise
+        with self._write_transaction() as connection:
+            row=connection.execute('SELECT status,compaction_id FROM compaction_attempts WHERE attempt_id=:attempt', {'attempt': attempt}).fetchone()
+            if row is None or row[0]!='succeeded' or row[1]!=identity:raise ValueError('summary attempt mismatch')
+            existing=connection.execute('SELECT status,output_summary_id,output_attempt_id FROM compactions WHERE compaction_id=:identity',{'identity':identity}).fetchone()
+            if existing is not None and existing['status'] in {'generated','committed'}:
+                if existing['output_summary_id']!=summary['item_id'] or existing['output_attempt_id']!=attempt:raise ValueError('compaction output is immutable')
+                if self._summary(connection,summary['item_id'])!=summary:raise ValueError('summary is immutable')
+                connection.rollback();return
+            self._put_summary(connection,summary,'compaction')
+            changed=connection.execute("UPDATE compactions SET status='generated',output_summary_id=:output_summary_id,output_attempt_id=:output_attempt_id,generated_at=:generated_at WHERE compaction_id=:compaction_id AND status='started'", {'output_summary_id': summary['item_id'], 'output_attempt_id': attempt, 'generated_at': time.time(), 'compaction_id': identity}).rowcount
+            if changed!=1:raise ValueError('compaction is not started')
 
     def terminate(self, identity, status, error=None):
         if status not in {'failed','cancelled','interrupted','superseded'}:raise ValueError('invalid terminal status')
-        with self.connection(write=True) as connection:
+        with self._write_transaction() as connection:
             connection.execute("UPDATE compactions SET status=:status,error_json=:error_json,finished_at=:finished_at WHERE compaction_id=:compaction_id AND status IN ('started','generated')", {'status': status, 'error_json': _json(error) if error else None, 'finished_at': time.time(), 'compaction_id': identity})
 
     def reconcile(self, execution_ids):
         """Only a runtime owner that confirmed these executions dead may call."""
-        with self.connection(write=True) as connection:
-            connection.execute('BEGIN IMMEDIATE')
-            try:
-                for execution_id in execution_ids:
-                    connection.execute("UPDATE compaction_attempts SET status='interrupted',finished_at=:finished_at WHERE status='started' AND compaction_id IN (SELECT compaction_id FROM compactions WHERE execution_id=:execution_id)", {'finished_at': time.time(), 'execution_id': execution_id})
-                    connection.execute("UPDATE compactions SET status='interrupted',finished_at=:finished_at WHERE execution_id=:execution_id AND status IN ('started','generated')", {'finished_at': time.time(), 'execution_id': execution_id})
-                connection.commit()
-            except BaseException:connection.rollback();raise
+        with self._write_transaction(busy_timeout=CONTEXT_ARCHIVE_BUSY_TIMEOUT_MS) as connection:
+            for execution_id in execution_ids:
+                connection.execute("UPDATE compaction_attempts SET status='interrupted',finished_at=:finished_at WHERE status='started' AND compaction_id IN (SELECT compaction_id FROM compactions WHERE execution_id=:execution_id)", {'finished_at': time.time(), 'execution_id': execution_id})
+                connection.execute("UPDATE compactions SET status='interrupted',finished_at=:finished_at WHERE execution_id=:execution_id AND status IN ('started','generated')", {'finished_at': time.time(), 'execution_id': execution_id})
 
     @staticmethod
     def _record(row):
