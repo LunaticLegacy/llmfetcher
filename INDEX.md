@@ -43,6 +43,7 @@ subdirectory has its own `INDEX.md`, and traversal stops at that boundary.
 | Tools | `tool_handler.py`, `tool_executor.py`, [`tools/`](tools/INDEX.md) | Tool schemas/registry, parallel execution, and built-in shell, knowledge, web, and dynamic-spawn factories; `create_swarm_tools` accepts a shared worker pool, a name-bound factory, an optional live-Agent binder, and optional external-plan leaf validation for worker-local handlers needing persistence/reload callbacks. |
 | Retrieval modules | [`rag_module/`](rag_module/INDEX.md), [`rag_module_tlb/`](rag_module_tlb/INDEX.md) | Legacy/knowledge-base RAG and auditable `INDEX.md` tree traversal. |
 | Interfaces | `cli.py`, [`demo/`](demo/INDEX.md) | Local CLI and example entry point. Browser control-plane ownership belongs to Angelus. |
+| Process-local locks | `lock_pool.py` | Bounded, reference-counted handles for the per-key process-local locks of context checkpoints, archive indexes and graph snapshots. Its own copy of the Angelus module: llmfetcher never imports Angelus. |
 | Verification | [`tests/`](tests/INDEX.md) | Unit and regression coverage for public API, context, DeepSeek routing, execution graph, TaskBus, and usage ledger. |
 
 ## Angelus Integration Points
