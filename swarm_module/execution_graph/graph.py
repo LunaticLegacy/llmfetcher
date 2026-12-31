@@ -78,6 +78,7 @@ from ...agent import Agent, AgentRunControl, AgentRunStopped
 from ...context_handlers import ContextHandlerLinear
 from ...events import ExecutionEvent, ExecutionHook
 from ...llm_fetcher import LLMFetcher
+from ...lock_pool import LockPool, PooledLock
 from ...llm_types import JsonObject, LLMBackendConfig, LLMOutput
 from ..snapshots import (
     ExecutionGraphSnapshot,
@@ -112,25 +113,29 @@ from .types import (
 )
 
 
-_SAVE_LOCKS: dict[Path, threading.RLock] = {}
-_SAVE_LOCKS_GUARD = threading.Lock()
+# Bounded pool of per-destination save locks.  An idle destination is evicted
+# once the pool exceeds its limit; a destination whose lock is held or awaited
+# never is, so one snapshot file is never replaced under two different locks.
+_SAVE_LOCKS = LockPool("execution_graph.save_locks")
 
 
-def _save_lock(destination: Path) -> threading.RLock:
-    """Return the per-destination lock serialising snapshot replacement.
+def _save_lock(destination: Path) -> PooledLock:
+    """Return the handle for the per-destination snapshot replacement lock.
 
     ``os.replace`` is atomic but contended on Windows: two threads replacing
     the same destination can make one fail with access denied. One lock per
     destination keeps last-writer-wins while letting independent graph files
     proceed in parallel.
+
+    Args:
+        destination: Graph snapshot file about to be replaced.
+
+    Returns:
+        A handle that resolves the destination's shared reentrant lock on every
+        ``with`` and pins its pool entry only while a thread holds or awaits
+        it.
     """
-    resolved = destination.resolve()
-    with _SAVE_LOCKS_GUARD:
-        lock = _SAVE_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.RLock()
-            _SAVE_LOCKS[resolved] = lock
-        return lock
+    return _SAVE_LOCKS.borrow(destination.resolve())
 
 
 class ExecutionGraph:

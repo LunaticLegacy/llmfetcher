@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import copy
+import sqlite3
 from pathlib import Path
 from typing import Any, Optional, Sequence, cast
 import uuid
@@ -58,6 +59,42 @@ from .graph_store import GraphStore
 from .projection import ContextGraphProjection
 from .retriever import GraphRetriever, GraphRetrievalResult, RetrievalConfig
 from ..usage_ledger import UsageRecord
+
+
+def stale_graph_generations(
+    target: Path,
+    graph_suffix: str,
+    *,
+    published: Path,
+    committed: str | None,
+) -> list[Path]:
+    """Return the graph generation files no committed head can reach.
+
+    Generation names end in a random ``uuid4`` hex suffix, so they carry no
+    ordering: neither the name nor the modification time can decide which of
+    two generations is newer. The only reachable generation is the one the
+    on-disk checkpoint head references, so that file is never a candidate, and
+    the generation this save published is kept as well. Everything else is a
+    crash orphan or a generation no head points at any more.
+
+    Args:
+        target: Primary checkpoint path; generations are its siblings.
+        graph_suffix: Suffix the graph handler appends to the checkpoint name.
+        published: Generation file this save published; never returned.
+        committed: Generation filename the canonical head references, or
+            ``None`` when the head references none.
+
+    Returns:
+        Sibling paths that are safe to delete.
+    """
+    stale: list[Path] = []
+    for candidate in target.parent.glob(f"{target.name}{graph_suffix}.*"):
+        if candidate == published:
+            continue
+        if committed is not None and candidate.name == committed:
+            continue
+        stale.append(candidate)
+    return stale
 
 
 class GraphContextHandler(ContextHandler):
@@ -530,10 +567,11 @@ class GraphContextHandler(ContextHandler):
         """
         self.bind_checkpoint(path)
         target = Path(path)
-        with checkpoint_lock(target):
-            return self._save_locked(target)
+        lock = checkpoint_lock(target)
+        with lock:
+            return self._save_locked(target, lock=lock)
 
-    def _save_locked(self, target: Path) -> bool:
+    def _save_locked(self, target: Path, *, lock: Any = None) -> bool:
         self._flush_pending()
         generation = uuid.uuid4().hex
         graph_name = f"{target.name}{self.graph_save_suffix}.{generation}"
@@ -541,7 +579,7 @@ class GraphContextHandler(ContextHandler):
         # The immutable graph is durable before the primary context commits
         # its reference, making the primary atomic replacement the pair's
         # transaction boundary.
-        if not self.store.save(graph_path):
+        if not self.store.save(graph_path, lock=lock):
             return False
         committed = self.linear.save(
             target,
@@ -552,12 +590,24 @@ class GraphContextHandler(ContextHandler):
             return False
         # Once the primary file references the new immutable graph, older
         # generations and crash-orphans are no longer reachable. Bound local
-        # storage without touching the legacy fixed companion filename.
-        for old_graph in target.parent.glob(
-            f"{target.name}{self.graph_save_suffix}.*"
+        # storage without touching the legacy fixed companion filename, and
+        # never delete the generation the canonical head still references: the
+        # commit above can be overtaken (another writer, or another process),
+        # and deleting that generation would leave the database pointing at a
+        # graph file that no longer exists.
+        try:
+            head_graph = self.linear.committed_graph_checkpoint(target)
+        except (OSError, ValueError, sqlite3.Error):
+            # An unreadable head cannot prove any generation is unreachable,
+            # so storage stays bounded by the next successful commit instead
+            # of by a guess.
+            return True
+        for old_graph in stale_graph_generations(
+            target,
+            self.graph_save_suffix,
+            published=graph_path,
+            committed=head_graph,
         ):
-            if old_graph == graph_path:
-                continue
             try:
                 old_graph.unlink()
             except OSError:

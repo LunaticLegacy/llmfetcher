@@ -18,7 +18,11 @@ from pathlib import Path
 from typing import Any, Protocol, Sequence
 
 from .base import checkpoint_lock
-from .durable import is_durable_pointer, read_context_metadata
+from .durable import (
+    CONTEXT_WRITE_BUSY_TIMEOUT_MS,
+    is_durable_pointer,
+    read_context_metadata,
+)
 
 
 @dataclass(frozen=True)
@@ -480,7 +484,11 @@ class SQLiteContextStorage:
             try:
                 # WAL keeps concurrent readers (projections) from blocking a save.
                 connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("PRAGMA busy_timeout=5000")
+                # Routine row writes share durable.py's short wait budget: the
+                # in-process checkpoint lock already serializes every writer.
+                connection.execute(
+                    f"PRAGMA busy_timeout={CONTEXT_WRITE_BUSY_TIMEOUT_MS}"
+                )
                 self._ensure_schema(connection)
                 # Autocommit mode lets the explicit BEGIN below own the whole
                 # batch, including the tool results, as one unit.
@@ -586,7 +594,9 @@ class SQLiteContextStorage:
             connection = self._connect(database)
             try:
                 connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("PRAGMA busy_timeout=5000")
+                connection.execute(
+                    f"PRAGMA busy_timeout={CONTEXT_WRITE_BUSY_TIMEOUT_MS}"
+                )
                 self._ensure_schema(connection)
                 connection.isolation_level = None
                 connection.execute("BEGIN IMMEDIATE")

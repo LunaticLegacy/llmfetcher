@@ -15,6 +15,7 @@ import re
 import threading
 import time
 import unicodedata
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -229,6 +230,10 @@ class TLBRAGHandler:
         tlb: Structured TLB cache (``dict[str, TLBEntry]``).
     """
 
+    #: Default number of worker Agents allowed to run at the same time. One
+    #: keeps the historical single-worker behaviour of :meth:`retrieve`.
+    DEFAULT_WORKER_CONCURRENCY = 1
+
     _METRICS_LOCK = threading.Lock()
     _METRICS: dict[str, int] = {"hits": 0, "misses": 0, "invalidations": 0, "errors": 0, "cache_loaded": 0}
 
@@ -238,6 +243,8 @@ class TLBRAGHandler:
         fetcher_instance: LLMFetcher,
         index_file_name: str = "INDEX.md",
         cache_path: str | Path | None = None,
+        *,
+        max_concurrent_workers: int = DEFAULT_WORKER_CONCURRENCY,
     ) -> None:
         self.root: Path = Path(root).resolve()
         self.llm_fetcher: LLMFetcher = fetcher_instance
@@ -248,7 +255,12 @@ class TLBRAGHandler:
         self.cache_path: Path = Path(cache_path)
         self.tlb: dict[str, TLBEntry] = {}
         self._tlb_lock = threading.Lock()
-        self._agent_lock = threading.Lock()
+        # Worker throttling, not field protection: a retrieval creates its own
+        # worker Agent and reads no shared handler field, so this is a
+        # concurrency budget rather than a mutex for state.
+        self._agent_slots = threading.BoundedSemaphore(
+            max(1, int(max_concurrent_workers))
+        )
         self._load_cache()
 
     # -- Public cache API ---------------------------------------------------
@@ -360,9 +372,22 @@ class TLBRAGHandler:
                         for k, e in self.tlb.items()
                     },
                 }
-            tmp = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-            tmp.replace(self.cache_path)
+            # A per-write unique name: two concurrent retrievals must never
+            # share one temp path, and the rename stays atomic either way.
+            temporary = self.cache_path.with_name(
+                f"{self.cache_path.name}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                temporary.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
+                )
+                temporary.replace(self.cache_path)
+            except OSError:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
         except OSError:
             pass
 
@@ -452,7 +477,7 @@ class TLBRAGHandler:
             TLBRAGHandler._METRICS["misses"] += 1
 
         # --- Fresh worker agent (P0-B) ---
-        with self._agent_lock:
+        with self._agent_slots:
             result = self._run_worker(query, query_key, known_start_node)
 
         # --- Validate model-reported cache_candidate (P0-C step 8-9) ---

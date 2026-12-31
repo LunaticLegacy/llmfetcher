@@ -1067,7 +1067,7 @@ class ContextHandlerLinear(ContextHandler):
                     temp_file.write(serialized)
                     temp_file.flush()
                     os.fsync(temp_file.fileno())
-                replace_checkpoint(temp_path, target)
+                replace_checkpoint(temp_path, target, lock=checkpoint_lock(target))
             except OSError:
                 if temp_path is not None:
                     try:
@@ -1213,6 +1213,34 @@ class ContextHandlerLinear(ContextHandler):
         except (OSError, sqlite3.Error, TypeError, KeyError, ValueError):
             return False
 
+    def committed_graph_checkpoint(self, path: str | Path) -> str | None:
+        """Return the graph generation the on-disk checkpoint head references.
+
+        The graph handler deletes superseded graph generations after a commit,
+        so it needs the reachable generation as the checkpoint actually stores
+        it. Generation names carry a random ``uuid4`` suffix and therefore no
+        ordering, and this handler's own ``graph_checkpoint`` is only what this
+        thread last committed, so neither can decide what is stale. For a
+        durable checkpoint the SQLite head owns the reference (the pointer JSON
+        is a mirror written after it); a legacy pointer JSON is its own
+        authority.
+
+        Args:
+            path: Checkpoint pointer path whose committed graph is requested.
+
+        Returns:
+            The committed graph filename, or ``None`` when the checkpoint does
+            not reference one.
+
+        Raises:
+            OSError, ValueError, sqlite3.Error: When the checkpoint or its
+                database cannot be read, so the caller can skip a destructive
+                cleanup instead of guessing.
+        """
+        metadata = read_context_metadata(Path(path))
+        graph = metadata.get("graph_checkpoint")
+        return graph if isinstance(graph, str) else None
+
     def bind_checkpoint(self, path, *, checkpoint_writer=None):
         """Bind persistence before automatic compaction can run on the first turn."""
         self._checkpoint_path = Path(path) if path else None
@@ -1292,7 +1320,7 @@ class ContextHandlerLinear(ContextHandler):
                 target.parent.mkdir(parents=True,exist_ok=True)
                 with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=target.parent,delete=False) as handle:
                     temp_path=Path(handle.name);json.dump(pointer,handle,ensure_ascii=False,indent=2);handle.flush();os.fsync(handle.fileno())
-                replace_checkpoint(temp_path,target);self.last_mirror_error=None
+                replace_checkpoint(temp_path,target,lock=checkpoint_lock(target));self.last_mirror_error=None
             except OSError as error:
                 if temp_path:temp_path.unlink(missing_ok=True)
                 self.last_mirror_error=error
